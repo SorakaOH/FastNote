@@ -1,11 +1,13 @@
 package com.fastnote.pad
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BlendMode
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -26,6 +28,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -41,6 +47,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognition
@@ -57,7 +64,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -67,7 +73,34 @@ class MainActivity : AppCompatActivity() {
         NONE, PAGES, PEN, HIGHLIGHTER, ERASER, SHAPE, STAMP, ARABIC, PDF
     }
 
-    private data class ExportResult(val uri: Uri?, val displayPath: String)
+    private enum class ExportFormat(
+        val shortLabel: String,
+        val fullLabel: String,
+        val ext: String,
+        val mimeType: String
+    ) {
+        PDF("PDF", "PDF (All Pages)", ".pdf", "application/pdf"),
+        PNG("PNG", "PNG (This Page)", ".png", "image/png"),
+        TXT("TXT", "TXT (Arabic Text)", ".txt", "text/plain")
+    }
+
+    private enum class ExportDestination {
+        PICK_FOLDER,
+        DOWNLOADS,
+        TELEGRAM,
+        SHARE_SHEET
+    }
+
+    private data class PendingExport(
+        val fileName: String,
+        val format: ExportFormat
+    )
+
+    private data class ExportResult(
+        val displayPath: String,
+        val uri: Uri? = null,
+        val file: File? = null
+    )
 
     // Pastel Coquette Jnotes-inspired Palette
     private val colorBgBlush = Color.parseColor("#FFF4F8")
@@ -75,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     private val colorCardBg = Color.parseColor("#FFFFFF")
     private val colorRoseAccent = Color.parseColor("#E91E63")
     private val colorRoseSoft = Color.parseColor("#F48FB1")
+    private val colorTelegramBlue = Color.parseColor("#229ED9")
     private val colorPillBorder = Color.parseColor("#F8BBD0")
     private val colorPlumText = Color.parseColor("#542740")
     private val colorMutedText = Color.parseColor("#9C6F86")
@@ -130,9 +164,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var iconPdf: ToolIconView
     private lateinit var iconSlide: ToolIconView
 
-    // Active popover state
+    // Active popover & document state
     private var openPopover: Popover = Popover.NONE
     private var currentNoteTitle = "Study Note"
+    private var pendingFolderExport: PendingExport? = null
 
     // Arabic text style state
     private var textFontIndex = 0
@@ -177,12 +212,30 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) openPdf(uri)
     }
 
+    private val createDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val pending = pendingFolderExport
+        pendingFolderExport = null
+        if (result.resultCode != Activity.RESULT_OK) {
+            if (pending != null) showWhisper("Save cancelled")
+            return@registerForActivityResult
+        }
+        val uri = result.data?.data ?: return@registerForActivityResult
+        if (pending != null) {
+            val chosenName = getDisplayNameFromUri(uri)?.takeIf { it.isNotBlank() } ?: pending.fileName
+            val finalExport = pending.copy(fileName = ensureExtension(chosenName, pending.format))
+            runExport(finalExport, ExportDestination.PICK_FOLDER, targetUri = uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setupUi()
+        inkCanvas.setHighlighterAlpha(118)
         initArabicRecognizer()
         refreshToolbarVisuals()
-        showWhisper("✨ Welcome! Tap any tool for options • Right strip slides pages")
+        showWhisper("✨ Welcome! Tap PDF for Save As, Folder Picker & Telegram")
     }
 
     override fun onPause() {
@@ -208,6 +261,7 @@ class MainActivity : AppCompatActivity() {
     private fun makeChip(
         label: String,
         active: Boolean = false,
+        activeColor: Int = colorRoseAccent,
         onClick: () -> Unit
     ): Button = Button(this).apply {
         text = label
@@ -219,7 +273,7 @@ class MainActivity : AppCompatActivity() {
         minimumWidth = 0
         setPadding(dp(10), dp(5), dp(10), dp(5))
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        styleChip(this, active)
+        styleChip(this, active, activeColor)
         val lp = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -229,14 +283,33 @@ class MainActivity : AppCompatActivity() {
         setOnClickListener { onClick() }
     }
 
-    private fun styleChip(btn: Button, active: Boolean) {
+    private fun styleChip(btn: Button, active: Boolean, activeColor: Int = colorRoseAccent) {
         if (active) {
-            btn.background = makeCardBg(colorRoseAccent, colorRoseAccent, 16)
+            btn.background = makeCardBg(activeColor, activeColor, 16)
             btn.setTextColor(Color.WHITE)
         } else {
             btn.background = makeCardBg(Color.parseColor("#FFF5F8"), colorPillBorder, 16)
             btn.setTextColor(colorPlumText)
         }
+    }
+
+    private fun makeDialogActionBtn(
+        label: String,
+        bgColor: Int,
+        textColor: Int,
+        strokeColor: Int = bgColor,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 12.5f
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(dp(10), dp(10), dp(10), dp(10))
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+        background = makeCardBg(bgColor, strokeColor, 14)
+        setTextColor(textColor)
+        setOnClickListener { onClick() }
     }
 
     private fun makeSectionLabel(text: String): TextView = TextView(this).apply {
@@ -336,7 +409,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(colorBgBlush)
         }
 
-        // Hidden-until-opened RTL text editor instance (persists text across popover toggles)
         outputEditText = EditText(this).apply {
             hint = "✨ اكتب أو حوّل خطك هنا..."
             setHintTextColor(colorRoseSoft)
@@ -347,7 +419,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        // 1. SINGLE COMPACT JNOTES-STYLE TOP BAR (~54dp)
+        // 1. SINGLE COMPACT JNOTES-STYLE TOP BAR
         val topBarWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -372,7 +444,6 @@ class MainActivity : AppCompatActivity() {
         })
         topBarWrap.addView(leftBar)
 
-        // Center scrollable realistic tool icons
         val toolScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -474,7 +545,6 @@ class MainActivity : AppCompatActivity() {
         toolScroll.addView(toolRow)
         topBarWrap.addView(toolScroll)
 
-        // Right compact Zoom Reset Pill
         zoomBadge = makeChip("100%") {
             if (inkCanvas.getZoomScale() > 1.03f) {
                 inkCanvas.resetZoom()
@@ -486,13 +556,12 @@ class MainActivity : AppCompatActivity() {
         topBarWrap.addView(zoomBadge)
         root.addView(topBarWrap)
 
-        // Hairline blush divider under top bar
         root.addView(View(this).apply {
             setBackgroundColor(colorPillBorder)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
         })
 
-        // 2. WORKSPACE (Canvas + Floating Popover + Reading Ruler + Dedicated Page Slide Rail)
+        // 2. WORKSPACE
         val mainRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -541,7 +610,6 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // Optional Translucent Pastel Reading Ruler Guide
         readingRuler = ReadingRulerView(this).apply {
             visibility = View.GONE
             val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42))
@@ -550,7 +618,6 @@ class MainActivity : AppCompatActivity() {
         }
         canvasOverlayFrame.addView(readingRuler)
 
-        // Floating Mini Focus Timer Pill
         timerPill = TextView(this).apply {
             text = "⏱ 25:00"
             textSize = 11.5f
@@ -570,7 +637,6 @@ class MainActivity : AppCompatActivity() {
         }
         canvasOverlayFrame.addView(timerPill)
 
-        // Floating Compact Popover Drawer Container (docked neatly top-center)
         popoverContainer = FrameLayout(this).apply {
             visibility = View.GONE
             val lp = FrameLayout.LayoutParams(
@@ -583,7 +649,6 @@ class MainActivity : AppCompatActivity() {
         }
         canvasOverlayFrame.addView(popoverContainer)
 
-        // Floating Auto-Fade Whisper Status Pill
         statusPill = TextView(this).apply {
             textSize = 11.5f
             setTextColor(Color.WHITE)
@@ -603,7 +668,6 @@ class MainActivity : AppCompatActivity() {
 
         mainRow.addView(canvasOverlayFrame)
 
-        // Dedicated Slim Right-Edge Page Slide Zone (1-finger glide without ink!)
         slideRail = PageSlideRailView(this).apply {
             onScrubFraction = { frac -> inkCanvas.setScrollFraction(frac) }
             onStepPage = { delta ->
@@ -680,7 +744,7 @@ class MainActivity : AppCompatActivity() {
         statusPill.text = msg
         statusPill.alpha = 1f
         statusPill.visibility = View.VISIBLE
-        uiHandler.postDelayed(hideStatusRunnable, 2700L)
+        uiHandler.postDelayed(hideStatusRunnable, 3000L)
     }
 
     // ==================== COMPACT POPOVERS ====================
@@ -703,7 +767,6 @@ class MainActivity : AppCompatActivity() {
     private fun showPopover(target: Popover) {
         openPopover = target
         popoverContainer.removeAllViews()
-        // Detach reusable EditText before re-attaching inside Arabic popover
         (outputEditText.parent as? ViewGroup)?.removeView(outputEditText)
 
         val card = LinearLayout(this).apply {
@@ -713,7 +776,6 @@ class MainActivity : AppCompatActivity() {
             elevation = dp(8).toFloat()
         }
 
-        // Popover header with title + close pill
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -727,7 +789,7 @@ class MainActivity : AppCompatActivity() {
             Popover.SHAPE -> "📐 Shapes"
             Popover.STAMP -> "🌸 Stamps"
             Popover.ARABIC -> "عربي • Auto Handwriting & Text Style"
-            Popover.PDF -> "📄 PDF, Save, Share & Study Tools"
+            Popover.PDF -> "📄 $currentNoteTitle • Save, Share & Telegram"
             Popover.NONE -> ""
         }
         header.addView(TextView(this).apply {
@@ -758,7 +820,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildPagesPopover(card: LinearLayout) {
-        // Zoom controls
         val zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -781,7 +842,7 @@ class MainActivity : AppCompatActivity() {
         })
         card.addView(zoomRow)
 
-        // Page actions
+        val actScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val actRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -802,11 +863,12 @@ class MainActivity : AppCompatActivity() {
                 })
             }
         }
+        actRow.addView(makeChip("✏️ Rename") { showRenameDialog(refreshPopover = Popover.PAGES) })
         actRow.addView(makeChip("💾 Save") { showSaveNoteDialog() })
         actRow.addView(makeChip("📚 My Notes") { showLoadNotesDialog() })
-        card.addView(actRow)
+        actScroll.addView(actRow)
+        card.addView(actScroll)
 
-        // Clickable Page Jump Pills
         card.addView(makeSectionLabel("Jump to Page (${inkCanvas.getPageCount()}):"))
         val pScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val pRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -997,7 +1059,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildArabicPopover(card: LinearLayout) {
-        // Row 1: Auto-convert switch + delay + manual convert + Move
         val r1Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r1.addView(makeChip(
@@ -1025,7 +1086,6 @@ class MainActivity : AppCompatActivity() {
         r1Scroll.addView(r1)
         card.addView(r1Scroll)
 
-        // Row 2: B / I / U + Font + Align + Copy
         val r2Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val r2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r2.addView(makeChip("B", active = textBold) {
@@ -1057,7 +1117,6 @@ class MainActivity : AppCompatActivity() {
         r2Scroll.addView(r2)
         card.addView(r2Scroll)
 
-        // Size slider + colors
         card.addView(makeSliderRow("Text Size", 12, 54, textSizeSp.roundToInt(), "pt") { v ->
             textSizeSp = v.toFloat()
             applyTextStyleLive()
@@ -1069,7 +1128,6 @@ class MainActivity : AppCompatActivity() {
             showPopover(Popover.ARABIC)
         })
 
-        // Edit box + actions
         syncOutputEditTextStyle()
         card.addView(
             outputEditText,
@@ -1099,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildPdfPopover(card: LinearLayout) {
-        // Row 1: Notebooks & PDF
+        // Row 1: Notebooks, Open PDF, Rename
         val r1Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         r1.addView(makeChip("📂 Open PDF", active = true) {
@@ -1112,21 +1170,34 @@ class MainActivity : AppCompatActivity() {
                 closePopover()
             })
         }
+        r1.addView(makeChip("✏️ Rename") { showRenameDialog(refreshPopover = Popover.PDF) })
         r1.addView(makeChip("💾 Save Note") { showSaveNoteDialog() })
         r1.addView(makeChip("📚 My Notes") { showLoadNotesDialog() })
         r1.addView(makeChip("➕ New Note") { startNewNote(); closePopover() })
         r1Scroll.addView(r1)
         card.addView(r1Scroll)
 
-        // Row 2: Share & Export to Downloads
-        card.addView(makeSectionLabel("Share & Downloads:"))
+        // Row 2: Save Anywhere (Rename + Format + Folder Picker) & Direct Telegram
+        card.addView(makeSectionLabel("Save Anywhere, Share & Telegram:"))
         val r2Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val r2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        r2.addView(makeChip("📤 Share PDF", active = true) { exportAllPagesPdf(shareAfter = true) })
-        r2.addView(makeChip("📥 PDF → Downloads") { exportAllPagesPdf(shareAfter = false) })
-        r2.addView(makeChip("🖼️ PNG → Downloads") { exportCurrentPagePng(shareAfter = false) })
-        r2.addView(makeChip("📤 Share PNG") { exportCurrentPagePng(shareAfter = true) })
-        r2.addView(makeChip("📝 Arabic .txt") { exportArabicTxt() })
+        r2.addView(makeChip("💾 Save As / Pick Folder", active = true) {
+            closePopover()
+            showSaveExportDialog(ExportFormat.PDF, highlightTelegram = false)
+        })
+        r2.addView(makeChip("✈️ Telegram", active = true, activeColor = colorTelegramBlue) {
+            closePopover()
+            showSaveExportDialog(ExportFormat.PDF, highlightTelegram = true)
+        })
+        r2.addView(makeChip("📤 Share…") {
+            closePopover()
+            showSaveExportDialog(ExportFormat.PDF, highlightTelegram = false)
+        })
+        r2.addView(makeChip("📥 Quick PDF → Downloads") {
+            closePopover()
+            val name = ensureExtension(currentNoteTitle, ExportFormat.PDF)
+            runExport(PendingExport(name, ExportFormat.PDF), ExportDestination.DOWNLOADS)
+        })
         r2Scroll.addView(r2)
         card.addView(r2Scroll)
 
@@ -1356,8 +1427,22 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== PDF VIEWER ====================
 
+    private fun getDisplayNameFromUri(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) c.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+
     private fun openPdf(uri: Uri) {
         showWhisper("Opening PDF...")
+        val pickedName = getDisplayNameFromUri(uri)
         workerExecutor.execute {
             try {
                 closePdfResources()
@@ -1377,8 +1462,11 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     clearPdfBitmapCache()
                     isPdfOpen = true
+                    if (!pickedName.isNullOrBlank()) {
+                        currentNoteTitle = cleanFileBaseName(pickedName, "PDF Note")
+                    }
                     inkCanvas.setDocumentPages(count, pdfMode = true, aspectRatio = aspect)
-                    showWhisper("Opened $count-page PDF — slide right strip or pinch zoom ✨")
+                    showWhisper("Opened \"$currentNoteTitle\" ($count pages) ✨")
                 }
             } catch (e: Exception) {
                 runOnUiThread { showWhisper("Could not open PDF: ${e.localizedMessage}") }
@@ -1456,7 +1544,45 @@ class MainActivity : AppCompatActivity() {
         pdfFileDescriptor = null
     }
 
-    // ==================== SAVE & LOAD NOTES ====================
+    // ==================== RENAME, SAVE & LOAD NOTES ====================
+
+    private fun cleanFileBaseName(raw: String, fallback: String): String {
+        var cleaned = raw.trim()
+        val lower = cleaned.lowercase(Locale.ROOT)
+        for (ext in listOf(".pdf", ".png", ".txt", ".json")) {
+            if (lower.endsWith(ext) && cleaned.length > ext.length) {
+                cleaned = cleaned.substring(0, cleaned.length - ext.length)
+                break
+            }
+        }
+        cleaned = cleaned
+            .replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]+"), "_")
+            .trim(' ', '.', '_')
+        return cleaned.ifBlank { fallback }
+    }
+
+    private fun ensureExtension(baseName: String, format: ExportFormat): String =
+        "${cleanFileBaseName(baseName, "FastNote")}${format.ext}"
+
+    private fun showRenameDialog(refreshPopover: Popover) {
+        val input = EditText(this).apply {
+            setText(currentNoteTitle)
+            setSelection(text.length)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            hint = "File / Note name"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("✏️ Rename Note / File")
+            .setMessage("This name is used when saving, exporting PDFs, and sharing to Telegram:")
+            .setView(input)
+            .setPositiveButton("Rename") { _, _ ->
+                currentNoteTitle = cleanFileBaseName(input.text.toString(), currentNoteTitle)
+                showPopover(refreshPopover)
+                showWhisper("Renamed to \"$currentNoteTitle\" ✨")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
 
     private fun notesDir(): File {
         val dir = File(filesDir, "saved_notes")
@@ -1471,14 +1597,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         AlertDialog.Builder(this)
-            .setTitle("💾 Save Notebook")
-            .setMessage("Give your note a cute name:")
+            .setTitle("💾 Save Inside App")
+            .setMessage("Give your notebook a name:")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
-                val rawTitle = input.text.toString().trim().ifEmpty { "Study Note" }
-                currentNoteTitle = rawTitle
-                val safeName = rawTitle.replace(Regex("[^a-zA-Z0-9\\u0600-\\u06FF _-]"), "_").ifBlank { "note" }
-                saveNoteInternal(safeName, rawTitle, quiet = false)
+                val cleanTitle = cleanFileBaseName(input.text.toString(), "Study Note")
+                currentNoteTitle = cleanTitle
+                saveNoteInternal(cleanTitle, cleanTitle, quiet = false)
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -1604,165 +1729,193 @@ class MainActivity : AppCompatActivity() {
         showWhisper("Started fresh notebook ✨")
     }
 
-    // ==================== EXPORT & SHARE (PDF / PNG / TXT) ====================
+    // ==================== SAVE AS, FOLDER PICKER, HIGHLIGHTS & TELEGRAM ====================
 
-    private fun safeFilePrefix(): String {
-        val base = currentNoteTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "FastNote" }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        return "${base}_$stamp"
-    }
+    private fun showSaveExportDialog(
+        defaultFormat: ExportFormat = ExportFormat.PDF,
+        highlightTelegram: Boolean = false
+    ) {
+        var selectedFormat = defaultFormat
 
-    private fun writeExportFile(
-        fileName: String,
-        mimeType: String,
-        writer: (OutputStream) -> Unit
-    ): ExportResult {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/FastNote")
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(6))
+        }
+
+        val nameLabel = makeSectionLabel("File Name (supports Arabic & English):")
+        wrap.addView(nameLabel)
+
+        val nameInput = EditText(this).apply {
+            setText(currentNoteTitle)
+            setSelection(text.length)
+            hint = "Example: Lecture_1_Notes"
+            background = makeCardBg(Color.parseColor("#FFF8FB"), colorPillBorder, 12)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+        }
+        wrap.addView(
+            nameInput,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, dp(2), 0, dp(6))
             }
-            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("Could not create file in Downloads")
-            contentResolver.openOutputStream(uri)?.use { writer(it) }
-                ?: throw IllegalStateException("Could not open output stream")
-            return ExportResult(uri, "Downloads/FastNote/$fileName")
-        } else {
-            val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "FastNote")
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { writer(it) }
-            return ExportResult(null, outFile.absolutePath)
+        )
+
+        wrap.addView(makeSectionLabel("File Type:"))
+        val formatRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
+        val previewText = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(colorMutedText)
+            setPadding(dp(4), dp(4), dp(4), dp(10))
+        }
+
+        fun updatePreview() {
+            val preview = ensureExtension(nameInput.text.toString(), selectedFormat)
+            previewText.text = "File: $preview  (${selectedFormat.fullLabel})"
+        }
+
+        val formatChips = mutableMapOf<ExportFormat, Button>()
+        for (fmt in ExportFormat.values()) {
+            val btn = makeChip(fmt.shortLabel, active = (fmt == selectedFormat)) {
+                selectedFormat = fmt
+                formatChips.forEach { (f, b) -> styleChip(b, f == selectedFormat) }
+                updatePreview()
+            }
+            formatChips[fmt] = btn
+            formatRow.addView(btn)
+        }
+        wrap.addView(formatRow)
+        wrap.addView(previewText)
+
+        nameInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updatePreview() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        updatePreview()
+
+        val dialogTitle = if (highlightTelegram) "✈️ Send File to Telegram" else "💾 Save As & Export"
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(dialogTitle)
+            .setView(wrap)
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        fun buildPendingOrWarn(): PendingExport? {
+            if (selectedFormat == ExportFormat.TXT && collectArabicText().isBlank()) {
+                showWhisper("No Arabic text on your pages to export yet")
+                return null
+            }
+            val cleanBase = cleanFileBaseName(nameInput.text.toString(), currentNoteTitle)
+            currentNoteTitle = cleanBase
+            return PendingExport(ensureExtension(cleanBase, selectedFormat), selectedFormat)
+        }
+
+        val rowTop = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        rowTop.addView(
+            makeDialogActionBtn(
+                label = "📁 Choose Folder…",
+                bgColor = if (highlightTelegram) Color.parseColor("#FFF5F8") else colorRoseAccent,
+                textColor = if (highlightTelegram) colorPlumText else Color.WHITE,
+                strokeColor = if (highlightTelegram) colorPillBorder else colorRoseAccent
+            ) {
+                val pending = buildPendingOrWarn() ?: return@makeDialogActionBtn
+                dialog.dismiss()
+                launchSystemSavePicker(pending)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, dp(4), 0)
+            }
+        )
+        rowTop.addView(
+            makeDialogActionBtn(
+                label = "📥 Downloads",
+                bgColor = Color.parseColor("#FFF5F8"),
+                textColor = colorPlumText,
+                strokeColor = colorPillBorder
+            ) {
+                val pending = buildPendingOrWarn() ?: return@makeDialogActionBtn
+                dialog.dismiss()
+                runExport(pending, ExportDestination.DOWNLOADS)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+        )
+        wrap.addView(rowTop)
+
+        val rowBot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        rowBot.addView(
+            makeDialogActionBtn(
+                label = "✈️ Send to Telegram",
+                bgColor = colorTelegramBlue,
+                textColor = Color.WHITE,
+                strokeColor = colorTelegramBlue
+            ) {
+                val pending = buildPendingOrWarn() ?: return@makeDialogActionBtn
+                dialog.dismiss()
+                runExport(pending, ExportDestination.TELEGRAM)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(0, 0, dp(4), 0)
+            }
+        )
+        rowBot.addView(
+            makeDialogActionBtn(
+                label = "📤 Other Apps…",
+                bgColor = Color.parseColor("#FFF5F8"),
+                textColor = colorPlumText,
+                strokeColor = colorPillBorder
+            ) {
+                val pending = buildPendingOrWarn() ?: return@makeDialogActionBtn
+                dialog.dismiss()
+                runExport(pending, ExportDestination.SHARE_SHEET)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(dp(4), 0, 0, 0)
+            }
+        )
+        wrap.addView(rowBot)
+
+        dialog.show()
     }
 
-    private fun launchShareSheet(uri: Uri?, mimeType: String, fallbackPath: String) {
-        if (uri == null) {
-            showWhisper("Saved to $fallbackPath")
-            return
-        }
+    private fun launchSystemSavePicker(pending: PendingExport) {
+        pendingFolderExport = pending
         try {
-            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = mimeType
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = pending.format.mimeType
+                putExtra(Intent.EXTRA_TITLE, pending.fileName)
             }
-            startActivity(Intent.createChooser(shareIntent, "Share from FastNote"))
+            createDocumentLauncher.launch(intent)
         } catch (e: Exception) {
-            showWhisper("Saved to $fallbackPath (share failed)")
+            pendingFolderExport = null
+            showWhisper("Folder picker unavailable — saving to Downloads")
+            runExport(pending, ExportDestination.DOWNLOADS)
         }
     }
 
-    private fun exportCurrentPagePng(shareAfter: Boolean) {
-        val pageIdx = inkCanvas.getCurrentVisiblePage()
-        val w = inkCanvas.getPageWidthPx().coerceAtLeast(720)
-        val h = inkCanvas.getPageHeightPx().coerceAtLeast(950)
-        val strokesSnapshot = inkCanvas.getAllStrokesSnapshot()[pageIdx].orEmpty()
-        val textsSnapshot = inkCanvas.getAllTextsSnapshot()[pageIdx].orEmpty()
-        val paper = inkCanvas.getPaperStyle()
-        val pdfOpenNow = isPdfOpen
-        val dm = resources.displayMetrics
-        val fileName = "${safeFilePrefix()}_p${pageIdx + 1}.png"
-
-        showWhisper(if (shareAfter) "Preparing PNG to share..." else "Exporting PNG...")
-        workerExecutor.execute {
-            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val inkLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            try {
-                val outCanvas = Canvas(outBmp)
-                if (pdfOpenNow && pdfRenderer != null) {
-                    outCanvas.drawColor(Color.WHITE)
-                    drawPdfPageCentered(outCanvas, w, h, pageIdx)
-                } else {
-                    InkCanvasView.drawPaperBackground(outCanvas, w, h, paper)
-                }
-                val inkCvs = Canvas(inkLayer)
-                for (rec in strokesSnapshot) InkCanvasView.drawStrokeRecord(inkCvs, rec)
-                outCanvas.drawBitmap(inkLayer, 0f, 0f, null)
-                InkCanvasView.drawTextStickers(outCanvas, w, textsSnapshot, dm, -1L)
-
-                val res = writeExportFile(fileName, "image/png") {
-                    outBmp.compress(Bitmap.CompressFormat.PNG, 100, it)
-                }
-                runOnUiThread {
-                    if (shareAfter) launchShareSheet(res.uri, "image/png", res.displayPath)
-                    else {
-                        showWhisper("Saved → ${res.displayPath}")
-                        Toast.makeText(this, "Saved to ${res.displayPath}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread { showWhisper("PNG failed: ${e.localizedMessage}") }
-            } finally {
-                inkLayer.recycle()
-                outBmp.recycle()
-            }
+    private fun sharedTempDir(): File {
+        val dir = File(cacheDir, "shared")
+        if (!dir.exists()) dir.mkdirs()
+        // Tidy up temp shares older than 1 hour so cache stays light
+        val cutoff = System.currentTimeMillis() - 3600_000L
+        dir.listFiles()?.forEach { f ->
+            if (f.lastModified() < cutoff) f.delete()
         }
+        return dir
     }
 
-    private fun exportAllPagesPdf(shareAfter: Boolean) {
-        val allStrokes = inkCanvas.getAllStrokesSnapshot()
+    private fun collectArabicText(): String {
         val allTexts = inkCanvas.getAllTextsSnapshot()
-        val w = inkCanvas.getPageWidthPx().coerceAtLeast(720)
-        val h = inkCanvas.getPageHeightPx().coerceAtLeast(950)
-        val total = inkCanvas.getPageCount()
-        val paper = inkCanvas.getPaperStyle()
-        val pdfOpenNow = isPdfOpen
-        val dm = resources.displayMetrics
-        val fileName = "${safeFilePrefix()}.pdf"
-
-        showWhisper(if (shareAfter) "Preparing PDF to share..." else "Exporting $total-page PDF...")
-        workerExecutor.execute {
-            val pdfDoc = PdfDocument()
-            try {
-                for (i in 0 until total) {
-                    val pageInfo = PdfDocument.PageInfo.Builder(w, h, i + 1).create()
-                    val pdfPage = pdfDoc.startPage(pageInfo)
-                    val cvs = pdfPage.canvas
-                    if (pdfOpenNow && pdfRenderer != null) {
-                        cvs.drawColor(Color.WHITE)
-                        drawPdfPageCentered(cvs, w, h, i)
-                    } else {
-                        InkCanvasView.drawPaperBackground(cvs, w, h, paper)
-                    }
-                    val sList = allStrokes[i].orEmpty()
-                    if (sList.isNotEmpty()) {
-                        val inkLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        try {
-                            val inkCvs = Canvas(inkLayer)
-                            for (rec in sList) InkCanvasView.drawStrokeRecord(inkCvs, rec)
-                            cvs.drawBitmap(inkLayer, 0f, 0f, null)
-                        } finally {
-                            inkLayer.recycle()
-                        }
-                    }
-                    val tList = allTexts[i].orEmpty()
-                    if (tList.isNotEmpty()) {
-                        InkCanvasView.drawTextStickers(cvs, w, tList, dm, -1L)
-                    }
-                    pdfDoc.finishPage(pdfPage)
-                }
-
-                val res = writeExportFile(fileName, "application/pdf") { pdfDoc.writeTo(it) }
-                runOnUiThread {
-                    if (shareAfter) launchShareSheet(res.uri, "application/pdf", res.displayPath)
-                    else {
-                        showWhisper("Saved PDF → ${res.displayPath}")
-                        Toast.makeText(this, "Saved to ${res.displayPath}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } catch (e: Exception) {
-                runOnUiThread { showWhisper("PDF failed: ${e.localizedMessage}") }
-            } finally {
-                pdfDoc.close()
-            }
-        }
-    }
-
-    private fun exportArabicTxt() {
-        val allTexts = inkCanvas.getAllTextsSnapshot()
-        val combined = buildString {
+        return buildString {
             for (p in allTexts.keys.sorted()) {
                 val stickers = allTexts[p].orEmpty()
                 if (stickers.isNotEmpty()) {
@@ -1773,19 +1926,400 @@ class MainActivity : AppCompatActivity() {
             val box = outputEditText.text.toString().trim()
             if (isBlank() && box.isNotEmpty()) append(box)
         }.trim()
+    }
 
-        if (combined.isBlank()) {
-            showWhisper("No Arabic text to export yet")
+    private fun runExport(
+        pending: PendingExport,
+        dest: ExportDestination,
+        targetUri: Uri? = null
+    ) {
+        val format = pending.format
+        val fileName = pending.fileName
+
+        if (format == ExportFormat.TXT) {
+            val content = collectArabicText()
+            if (content.isBlank()) {
+                showWhisper("No Arabic text to export yet")
+                return
+            }
+            showWhisper("Saving $fileName…")
+            workerExecutor.execute {
+                try {
+                    val res = writeBytesToDestination(fileName, format.mimeType, dest, targetUri) { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    }
+                    runOnUiThread { onExportCompleted(pending, dest, res) }
+                } catch (e: Exception) {
+                    runOnUiThread { showWhisper("Export failed: ${e.localizedMessage}") }
+                }
+            }
             return
         }
-        val fileName = "${safeFilePrefix()}.txt"
+
+        // Snapshot everything safely on the UI thread before handing off to workerExecutor
+        val allStrokes = inkCanvas.getAllStrokesSnapshot()
+        val allTexts = inkCanvas.getAllTextsSnapshot()
+        val baseW = inkCanvas.getPageWidthPx().coerceAtLeast(720)
+        val baseH = inkCanvas.getPageHeightPx().coerceAtLeast(950)
+        val totalPages = inkCanvas.getPageCount()
+        val currentPage = inkCanvas.getCurrentVisiblePage()
+        val paper = inkCanvas.getPaperStyle()
+        val pdfOpenNow = isPdfOpen
+        val dm = resources.displayMetrics
+        val idealScale = (1280f / baseW.toFloat()).coerceIn(1.0f, 1.75f)
+
+        showWhisper(
+            when (dest) {
+                ExportDestination.TELEGRAM -> "Preparing $fileName for Telegram…"
+                ExportDestination.SHARE_SHEET -> "Preparing $fileName to share…"
+                else -> "Exporting $fileName…"
+            }
+        )
+
         workerExecutor.execute {
             try {
-                val res = writeExportFile(fileName, "text/plain") { it.write(combined.toByteArray(Charsets.UTF_8)) }
-                runOnUiThread { showWhisper("Saved → ${res.displayPath}") }
+                if (format == ExportFormat.PNG) {
+                    val pageBmp = renderPageWithRetry(
+                        pageIdx = currentPage,
+                        baseW = baseW,
+                        baseH = baseH,
+                        preferredScale = idealScale,
+                        strokes = allStrokes[currentPage].orEmpty(),
+                        texts = allTexts[currentPage].orEmpty(),
+                        paper = paper,
+                        pdfOpenNow = pdfOpenNow,
+                        dm = dm
+                    )
+                    try {
+                        val res = writeBytesToDestination(fileName, format.mimeType, dest, targetUri) { out ->
+                            pageBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                        runOnUiThread { onExportCompleted(pending, dest, res) }
+                    } finally {
+                        pageBmp.recycle()
+                    }
+                } else {
+                    val pdfDoc = PdfDocument()
+                    try {
+                        for (i in 0 until totalPages) {
+                            if (totalPages > 1) {
+                                runOnUiThread { showWhisper("Building $fileName… (${i + 1}/$totalPages)") }
+                            }
+                            val pageBmp = renderPageWithRetry(
+                                pageIdx = i,
+                                baseW = baseW,
+                                baseH = baseH,
+                                preferredScale = idealScale,
+                                strokes = allStrokes[i].orEmpty(),
+                                texts = allTexts[i].orEmpty(),
+                                paper = paper,
+                                pdfOpenNow = pdfOpenNow,
+                                dm = dm
+                            )
+                            try {
+                                val pageInfo = PdfDocument.PageInfo.Builder(baseW, baseH, i + 1).create()
+                                val pdfPage = pdfDoc.startPage(pageInfo)
+                                val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+                                pdfPage.canvas.drawBitmap(
+                                    pageBmp,
+                                    null,
+                                    RectF(0f, 0f, baseW.toFloat(), baseH.toFloat()),
+                                    bmpPaint
+                                )
+                                pdfDoc.finishPage(pdfPage)
+                            } finally {
+                                pageBmp.recycle()
+                            }
+                        }
+                        val res = writeBytesToDestination(fileName, format.mimeType, dest, targetUri) { out ->
+                            pdfDoc.writeTo(out)
+                        }
+                        runOnUiThread { onExportCompleted(pending, dest, res) }
+                    } finally {
+                        pdfDoc.close()
+                    }
+                }
             } catch (e: Exception) {
                 runOnUiThread { showWhisper("Export failed: ${e.localizedMessage}") }
             }
+        }
+    }
+
+    private fun renderPageWithRetry(
+        pageIdx: Int,
+        baseW: Int,
+        baseH: Int,
+        preferredScale: Float,
+        strokes: List<InkCanvasView.StrokeRecord>,
+        texts: List<InkCanvasView.TextSticker>,
+        paper: InkCanvasView.PaperStyle,
+        pdfOpenNow: Boolean,
+        dm: DisplayMetrics
+    ): Bitmap = try {
+        renderFlattenedPageBitmap(pageIdx, baseW, baseH, preferredScale, strokes, texts, paper, pdfOpenNow, dm)
+    } catch (_: OutOfMemoryError) {
+        renderFlattenedPageBitmap(pageIdx, baseW, baseH, 1.0f, strokes, texts, paper, pdfOpenNow, dm)
+    }
+
+    /**
+     * Composites PDF/paper + vivid Multiply highlights + pen/shapes/stamps + Arabic text
+     * onto a single opaque bitmap so highlights NEVER disappear in PDF viewers or Telegram!
+     */
+    private fun renderFlattenedPageBitmap(
+        pageIdx: Int,
+        baseW: Int,
+        baseH: Int,
+        exportScale: Float,
+        strokes: List<InkCanvasView.StrokeRecord>,
+        texts: List<InkCanvasView.TextSticker>,
+        paper: InkCanvasView.PaperStyle,
+        pdfOpenNow: Boolean,
+        dm: DisplayMetrics
+    ): Bitmap {
+        val outW = (baseW * exportScale).roundToInt().coerceAtLeast(1)
+        val outH = (baseH * exportScale).roundToInt().coerceAtLeast(1)
+
+        val pageBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val pageCanvas = Canvas(pageBmp)
+        pageCanvas.drawColor(Color.WHITE)
+
+        // 1. Background PDF page (rendered sharp at full output size) or notebook paper
+        if (pdfOpenNow && pdfRenderer != null) {
+            drawPdfPageCentered(pageCanvas, outW, outH, pageIdx)
+        } else {
+            pageCanvas.save()
+            pageCanvas.scale(exportScale, exportScale)
+            InkCanvasView.drawPaperBackground(pageCanvas, baseW, baseH, paper)
+            pageCanvas.restore()
+        }
+
+        // 2. Separate Highlighter layer + Ink layer while honoring eraser order chronologically
+        if (strokes.isNotEmpty()) {
+            val hasHi = strokes.any { it.mode == InkCanvasView.ToolMode.HIGHLIGHTER }
+            val hasInk = strokes.any {
+                it.mode != InkCanvasView.ToolMode.HIGHLIGHTER && it.mode != InkCanvasView.ToolMode.ERASER
+            }
+
+            val hiBmp = if (hasHi) Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888) else null
+            val inkBmp = if (hasInk) Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888) else null
+            try {
+                val hiCanvas = hiBmp?.let { Canvas(it).apply { scale(exportScale, exportScale) } }
+                val inkCanvasLayer = inkBmp?.let { Canvas(it).apply { scale(exportScale, exportScale) } }
+                val useMultiply = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+
+                for (rec in strokes) {
+                    when (rec.mode) {
+                        InkCanvasView.ToolMode.HIGHLIGHTER -> {
+                            if (hiCanvas != null) {
+                                // Guard against legacy opaque highlights & boost slightly for crisp Multiply color
+                                val baseAlpha = if (rec.alpha >= 245) 128 else rec.alpha
+                                val adjustedAlpha = if (useMultiply) {
+                                    (baseAlpha * 1.38f).roundToInt().coerceIn(82, 225)
+                                } else {
+                                    baseAlpha.coerceIn(72, 190)
+                                }
+                                InkCanvasView.drawStrokeRecord(hiCanvas, rec.copy(alpha = adjustedAlpha))
+                            }
+                        }
+
+                        InkCanvasView.ToolMode.ERASER -> {
+                            if (hiCanvas != null) InkCanvasView.drawStrokeRecord(hiCanvas, rec)
+                            if (inkCanvasLayer != null) InkCanvasView.drawStrokeRecord(inkCanvasLayer, rec)
+                        }
+
+                        else -> {
+                            if (inkCanvasLayer != null) InkCanvasView.drawStrokeRecord(inkCanvasLayer, rec)
+                        }
+                    }
+                }
+
+                // Draw highlights FIRST with Multiply blend (keeps black PDF text crisp & vivid!)
+                if (hiBmp != null) {
+                    val hiPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                    if (useMultiply) {
+                        hiPaint.blendMode = BlendMode.MULTIPLY
+                    }
+                    pageCanvas.drawBitmap(hiBmp, 0f, 0f, hiPaint)
+                }
+
+                // Draw pens, pencils, shapes & stamps on TOP of highlights
+                if (inkBmp != null) {
+                    pageCanvas.drawBitmap(inkBmp, 0f, 0f, null)
+                }
+            } finally {
+                hiBmp?.recycle()
+                inkBmp?.recycle()
+            }
+        }
+
+        // 3. Draw crisp Arabic / English text stickers on top
+        if (texts.isNotEmpty()) {
+            pageCanvas.save()
+            pageCanvas.scale(exportScale, exportScale)
+            InkCanvasView.drawTextStickers(pageCanvas, baseW, texts, dm, -1L)
+            pageCanvas.restore()
+        }
+
+        return pageBmp
+    }
+
+    private fun writeBytesToDestination(
+        fileName: String,
+        mimeType: String,
+        dest: ExportDestination,
+        targetUri: Uri?,
+        writer: (OutputStream) -> Unit
+    ): ExportResult = when (dest) {
+        ExportDestination.PICK_FOLDER -> {
+            val uri = targetUri ?: throw IllegalStateException("No folder selected")
+            val stream = try {
+                contentResolver.openOutputStream(uri, "wt")
+            } catch (_: Exception) {
+                contentResolver.openOutputStream(uri, "w")
+            } ?: throw IllegalStateException("Could not write to selected folder")
+            stream.use { writer(it) }
+            ExportResult(displayPath = fileName, uri = uri)
+        }
+
+        ExportDestination.DOWNLOADS -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/FastNote")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("Could not create file in Downloads")
+                contentResolver.openOutputStream(uri)?.use { writer(it) }
+                    ?: throw IllegalStateException("Could not open Downloads stream")
+                ExportResult(displayPath = "Downloads/FastNote/$fileName", uri = uri)
+            } else {
+                val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "FastNote")
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, fileName)
+                FileOutputStream(outFile).use { writer(it) }
+                ExportResult(displayPath = outFile.absolutePath, file = outFile)
+            }
+        }
+
+        ExportDestination.TELEGRAM, ExportDestination.SHARE_SHEET -> {
+            val outFile = File(sharedTempDir(), fileName)
+            FileOutputStream(outFile).use { writer(it) }
+            ExportResult(displayPath = fileName, file = outFile)
+        }
+    }
+
+    private fun onExportCompleted(
+        pending: PendingExport,
+        dest: ExportDestination,
+        res: ExportResult
+    ) {
+        when (dest) {
+            ExportDestination.TELEGRAM -> {
+                val file = res.file ?: return
+                shareFile(file, pending.format.mimeType, preferTelegram = true)
+            }
+
+            ExportDestination.SHARE_SHEET -> {
+                val file = res.file ?: return
+                shareFile(file, pending.format.mimeType, preferTelegram = false)
+            }
+
+            ExportDestination.PICK_FOLDER, ExportDestination.DOWNLOADS -> {
+                val label = if (dest == ExportDestination.PICK_FOLDER) {
+                    "Saved \"${res.displayPath}\"!"
+                } else {
+                    "Saved → ${res.displayPath}"
+                }
+                showWhisper(label)
+                AlertDialog.Builder(this)
+                    .setTitle("✅ File Saved")
+                    .setMessage(label)
+                    .setPositiveButton("✈️ Send to Telegram") { _, _ ->
+                        copySavedAndShare(pending, res, preferTelegram = true)
+                    }
+                    .setNeutralButton("📤 Share…") { _, _ ->
+                        copySavedAndShare(pending, res, preferTelegram = false)
+                    }
+                    .setNegativeButton("Done", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun copySavedAndShare(
+        pending: PendingExport,
+        res: ExportResult,
+        preferTelegram: Boolean
+    ) {
+        if (res.file != null && res.file.exists()) {
+            shareFile(res.file, pending.format.mimeType, preferTelegram)
+            return
+        }
+        val uri = res.uri ?: run {
+            runExport(pending, if (preferTelegram) ExportDestination.TELEGRAM else ExportDestination.SHARE_SHEET)
+            return
+        }
+        workerExecutor.execute {
+            try {
+                val outFile = File(sharedTempDir(), pending.fileName)
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                } ?: throw IllegalStateException("Could not read saved file")
+                runOnUiThread {
+                    shareFile(outFile, pending.format.mimeType, preferTelegram)
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    runExport(
+                        pending,
+                        if (preferTelegram) ExportDestination.TELEGRAM else ExportDestination.SHARE_SHEET
+                    )
+                }
+            }
+        }
+    }
+
+    private fun shareFile(file: File, mimeType: String, preferTelegram: Boolean) {
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (e: Exception) {
+            showWhisper("Share setup error: ${e.localizedMessage}")
+            return
+        }
+
+        val baseIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, file.name)
+            clipData = ClipData.newRawUri(file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+
+        if (preferTelegram) {
+            val telegramPackages = listOf(
+                "org.telegram.messenger",
+                "org.telegram.messenger.web",
+                "org.thunderdog.challegram"
+            )
+            for (pkg in telegramPackages) {
+                val tgIntent = Intent(baseIntent).apply { setPackage(pkg) }
+                if (tgIntent.resolveActivity(packageManager) != null) {
+                    try {
+                        startActivity(tgIntent)
+                        return
+                    } catch (_: Exception) {
+                        // Try next package or fallback
+                    }
+                }
+            }
+            showWhisper("Telegram app not found — pick it from Share menu")
+        }
+
+        try {
+            startActivity(Intent.createChooser(baseIntent, "Share ${file.name}"))
+        } catch (e: Exception) {
+            showWhisper("Share failed: ${e.localizedMessage}")
         }
     }
 
@@ -1812,6 +2346,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        uiHandler.removeCallbacks(hideStatusRunnable)
         studyTimer?.cancel()
         arabicRecognizer?.close()
         clearPdfBitmapCache()
@@ -1851,7 +2386,6 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
         val h = height.toFloat()
         val lift = if (isSelectedTool) -2.5f * density else 0f
 
-        // Soft glowing Jnotes-style pill background when selected
         bgRect.set(2f * density, 2f * density, w - 2f * density, h - 2f * density)
         if (isSelectedTool) {
             p.style = Paint.Style.FILL
@@ -1888,21 +2422,16 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
 
         when (writingSubKind) {
             InkCanvasView.ToolMode.PENCIL -> {
-                // Classic yellow wooden pencil with pink eraser & silver ferrule
                 p.style = Paint.Style.FILL
-                // Pink eraser cap
                 p.color = Color.parseColor("#F48FB1")
                 canvas.drawRoundRect(-4.5f * d, -15f * d, 4.5f * d, -9f * d, 2.5f * d, 2.5f * d, p)
-                // Silver metal band
                 p.color = Color.parseColor("#CFD8DC")
                 canvas.drawRect(-4.5f * d, -10.5f * d, 4.5f * d, -7f * d, p)
-                // Warm butter yellow pencil body with subtle gradient
                 p.shader = LinearGradient(-4.5f * d, 0f, 4.5f * d, 0f,
                     intArrayOf(Color.parseColor("#F9A825"), Color.parseColor("#FFE082"), Color.parseColor("#FBC02D")),
                     null, Shader.TileMode.CLAMP)
                 canvas.drawRect(-4.5f * d, -7f * d, 4.5f * d, 7.5f * d, p)
                 p.shader = null
-                // Sharpened wood cone
                 p.color = Color.parseColor("#F5CBA7")
                 path.reset()
                 path.moveTo(-4.5f * d, 7.5f * d)
@@ -1910,7 +2439,6 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
                 path.lineTo(0f, 15.5f * d)
                 path.close()
                 canvas.drawPath(path, p)
-                // Colored graphite tip
                 p.color = accentColor
                 path.reset()
                 path.moveTo(-1.8f * d, 12.2f * d)
@@ -1921,17 +2449,14 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
             }
 
             InkCanvasView.ToolMode.FOUNTAIN -> {
-                // Sleek rose-gold barrel + gold calligraphy nib
                 p.style = Paint.Style.FILL
                 p.shader = LinearGradient(-4.8f * d, 0f, 4.8f * d, 0f,
                     intArrayOf(Color.parseColor("#AD1457"), Color.parseColor("#F48FB1"), Color.parseColor("#C2185B")),
                     null, Shader.TileMode.CLAMP)
                 canvas.drawRoundRect(-4.5f * d, -15f * d, 4.5f * d, 2.5f * d, 3.5f * d, 3.5f * d, p)
                 p.shader = null
-                // Gold grip ring
                 p.color = Color.parseColor("#FFD54F")
                 canvas.drawRect(-4.8f * d, 1.5f * d, 4.8f * d, 4f * d, p)
-                // Nib
                 p.color = Color.parseColor("#FFE082")
                 path.reset()
                 path.moveTo(-4f * d, 4f * d)
@@ -1940,7 +2465,6 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
                 path.lineTo(-0.8f * d, 15.5f * d)
                 path.close()
                 canvas.drawPath(path, p)
-                // Nib ink slit + tip dot
                 p.style = Paint.Style.STROKE
                 p.strokeWidth = 1.2f * d
                 p.color = accentColor
@@ -1950,28 +2474,23 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
             }
 
             else -> {
-                // Glossy Jnotes-style gel/ballpoint pen (+ halo for Glow)
                 if (writingSubKind == InkCanvasView.ToolMode.GLOW) {
                     p.style = Paint.Style.FILL
                     p.color = Color.argb(95, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
                     canvas.drawCircle(0f, 13.5f * d, 6.2f * d, p)
                 }
-                // Cream glossy barrel
                 p.style = Paint.Style.FILL
                 p.shader = LinearGradient(-4.8f * d, 0f, 4.8f * d, 0f,
                     intArrayOf(Color.parseColor("#FCE4EC"), Color.WHITE, Color.parseColor("#F8BBD0")),
                     null, Shader.TileMode.CLAMP)
                 canvas.drawRoundRect(-4.5f * d, -15f * d, 4.5f * d, 6f * d, 3.5f * d, 3.5f * d, p)
                 p.shader = null
-                // Color band showing active ink color
                 p.color = accentColor
                 canvas.drawRect(-4.5f * d, -9f * d, 4.5f * d, -3.5f * d, p)
-                // Outline for crispness
                 p.style = Paint.Style.STROKE
                 p.strokeWidth = 0.8f * d
                 p.color = Color.parseColor("#C79AB0")
                 canvas.drawRoundRect(-4.5f * d, -15f * d, 4.5f * d, 6f * d, 3.5f * d, 3.5f * d, p)
-                // Tapered metallic tip cone
                 p.style = Paint.Style.FILL
                 p.color = Color.parseColor("#CFD8DC")
                 path.reset()
@@ -1981,10 +2500,8 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
                 path.lineTo(-1.1f * d, 13.2f * d)
                 path.close()
                 canvas.drawPath(path, p)
-                // Colored nib dot
                 p.color = accentColor
                 canvas.drawCircle(0f, 14.3f * d, 1.8f * d, p)
-                // Little dashes if Dashed mode
                 if (writingSubKind == InkCanvasView.ToolMode.DASHED) {
                     p.color = accentColor
                     canvas.drawLine(-4f * d, 15.8f * d, -1f * d, 15.8f * d, p)
@@ -1999,23 +2516,19 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
         val d = density
         canvas.save()
         canvas.rotate(30f)
-        // Soft body with translucent tint gradient
         p.style = Paint.Style.FILL
         p.shader = LinearGradient(-6.2f * d, 0f, 6.2f * d, 0f,
             intArrayOf(accentColor, Color.WHITE, accentColor),
             null, Shader.TileMode.CLAMP)
         canvas.drawRoundRect(-6.2f * d, -14f * d, 6.2f * d, 5.5f * d, 3f * d, 3f * d, p)
         p.shader = null
-        // Subtle body rim
         p.style = Paint.Style.STROKE
         p.strokeWidth = 0.9f * d
         p.color = Color.argb(120, 90, 50, 70)
         canvas.drawRoundRect(-6.2f * d, -14f * d, 6.2f * d, 5.5f * d, 3f * d, 3f * d, p)
-        // White collar
         p.style = Paint.Style.FILL
         p.color = Color.WHITE
         canvas.drawRect(-5.5f * d, 5.5f * d, 5.5f * d, 8.2f * d, p)
-        // Iconic wide angled chisel tip
         p.color = accentColor
         path.reset()
         path.moveTo(-4.2f * d, 8.2f * d)
@@ -2031,19 +2544,15 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
         val d = density
         canvas.save()
         canvas.rotate(-22f)
-        // Soft contact shadow
         p.style = Paint.Style.FILL
         p.color = Color.argb(35, 100, 40, 65)
         canvas.drawRoundRect(-10f * d, -6f * d, 11f * d, 8f * d, 3.5f * d, 3.5f * d, p)
-        // Pastel blush rubber block
         p.color = Color.parseColor("#FFADC6")
         canvas.drawRoundRect(-10.5f * d, -7.5f * d, 10.5f * d, 6.5f * d, 3.5f * d, 3.5f * d, p)
-        // Crisp white paper sleeve on back half
         p.color = Color.WHITE
         canvas.drawRoundRect(0f, -7.5f * d, 10.5f * d, 6.5f * d, 2.5f * d, 2.5f * d, p)
         p.color = Color.parseColor("#E91E63")
         canvas.drawRect(0f, -7.5f * d, 2.2f * d, 6.5f * d, p)
-        // Crisp outline
         p.style = Paint.Style.STROKE
         p.strokeWidth = 1f * d
         p.color = Color.parseColor("#B5748D")
@@ -2091,7 +2600,6 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
         val offset = (p.descent() + p.ascent()) / 2f
         canvas.drawText("ع", -1f * d, -offset - 1f * d, p)
         p.typeface = Typeface.DEFAULT
-        // Glowing status dot (green when Auto-Arabic ON)
         p.color = if (autoDotOn) Color.parseColor("#43A047") else Color.parseColor("#BDBDBD")
         canvas.drawCircle(9.5f * d, -9.5f * d, 4f * d, p)
         p.style = Paint.Style.STROKE
@@ -2109,7 +2617,6 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
         p.strokeWidth = 1.1f * d
         p.color = Color.parseColor("#C2185B")
         canvas.drawRoundRect(-9f * d, -12f * d, 9f * d, 12f * d, 2.5f * d, 2.5f * d, p)
-        // Little rose ribbon banner
         p.style = Paint.Style.FILL
         p.color = Color.parseColor("#E91E63")
         canvas.drawRoundRect(-10f * d, -2f * d, 10f * d, 7.5f * d, 2f * d, 2f * d, p)
@@ -2141,7 +2648,6 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
         p.strokeWidth = 2f * d
         p.strokeCap = Paint.Cap.ROUND
         p.color = Color.parseColor("#AD1457")
-        // Up/down page slide double arrow
         canvas.drawLine(0f, -9f * d, 0f, 9f * d, p)
         canvas.drawLine(-4.5f * d, -4.5f * d, 0f, -9f * d, p)
         canvas.drawLine(4.5f * d, -4.5f * d, 0f, -9f * d, p)
@@ -2183,20 +2689,17 @@ class PageSlideRailView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
-        // Soft pastel slide-zone backdrop
         p.style = Paint.Style.FILL
         p.color = Color.parseColor("#FFF0F6")
         canvas.drawRect(0f, 0f, w, h, p)
         p.color = Color.parseColor("#F8BBD0")
         canvas.drawRect(0f, 0f, 1.2f * d, h, p)
 
-        // Top ▲ button
         p.color = Color.parseColor("#AD1457")
         p.textSize = 11f * d
         p.textAlign = Paint.Align.CENTER
         canvas.drawText("▲", w / 2f, btnSize * 0.65f, p)
 
-        // Bottom ▼ (+ optional + page button)
         val downY = if (allowAdd) h - btnSize * 1.35f else h - btnSize * 0.35f
         canvas.drawText("▼", w / 2f, downY, p)
         if (allowAdd) {
@@ -2207,7 +2710,6 @@ class PageSlideRailView(context: Context) : View(context) {
             p.typeface = Typeface.DEFAULT
         }
 
-        // Slide Track
         val tTop = trackTop()
         val tBot = trackBottom()
         if (tBot - tTop < 40f * d) return
@@ -2216,7 +2718,6 @@ class PageSlideRailView(context: Context) : View(context) {
         rect.set(w / 2f - 3f * d, tTop, w / 2f + 3f * d, tBot)
         canvas.drawRoundRect(rect, 3f * d, 3f * d, p)
 
-        // Mini dots representing pages (capped at 14)
         if (totalPages in 2..14) {
             p.color = Color.parseColor("#F06292")
             for (i in 0 until totalPages) {
@@ -2225,7 +2726,6 @@ class PageSlideRailView(context: Context) : View(context) {
             }
         }
 
-        // Draggable cute rose pill showing current page
         val thumbH = 42f * d
         val usable = (tBot - tTop - thumbH).coerceAtLeast(1f)
         val thumbTop = tTop + fraction * usable
@@ -2295,15 +2795,12 @@ class ReadingRulerView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
-        // Translucent pastel pink reading guide strip
         p.style = Paint.Style.FILL
         p.color = Color.argb(65, 240, 98, 146)
         canvas.drawRect(0f, 0f, w, h, p)
-        // Top & bottom thin rose tracking lines
         p.color = Color.argb(190, 233, 30, 99)
         canvas.drawRect(0f, 0f, w, 2f * d, p)
         canvas.drawRect(0f, h - 2f * d, w, h, p)
-        // Drag grip pill on right side
         p.color = Color.parseColor("#E91E63")
         canvas.drawRoundRect(w - 58f * d, h / 2f - 9f * d, w - 8f * d, h / 2f + 9f * d, 9f * d, 9f * d, p)
         p.color = Color.WHITE
