@@ -1,5 +1,6 @@
 package com.fastnote.pad
 
+import androidx.core.content.res.ResourcesCompat
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
