@@ -379,7 +379,7 @@ class FastNoteLibrary(private val context: Context) {
     // ==================== HELPERS ====================
 
     private fun sanitizeName(raw: String): String =
-        raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]+"), "_").trim(' ', '.')
+        raw.trim().replace(Regex("[\\/:*?\"<>|\r\n\t]+"), "_").trim(' ', '.')
 
     private fun uniqueFile(dir: File, base: String, ext: String): File {
         fun build(suffix: String): File =
