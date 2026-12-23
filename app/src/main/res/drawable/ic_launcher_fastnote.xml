@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Pastel pink full-bleed background -->
+    <path
+        android:fillColor="#FFD1E3"
+        android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+
+    <!-- Soft blush center halo -->
+    <path
+        android:fillColor="#FFE8F1"
+        android:pathData="M54,12 C77.2,12 96,30.8 96,54 C96,77.2 77.2,96 54,96 C30.8,96 12,77.2 12,54 C12,30.8 30.8,12 54,12 Z" />
+
+    <!-- Notebook soft shadow -->
+    <path
+        android:fillColor="#F4A6C1"
+        android:pathData="M38,28 L73,28 Q79,28 79,34 L79,79 Q79,85 73,85 L38,85 Q32,85 32,79 L32,34 Q32,28 38,28 Z" />
+
+    <!-- Cream notebook cover -->
+    <path
+        android:fillColor="#FFF9FB"
+        android:pathData="M35,25 L70,25 Q76,25 76,31 L76,76 Q76,82 70,82 L35,82 Q29,82 29,76 L29,31 Q29,25 35,25 Z" />
+
+    <!-- Rose notebook spine -->
+    <path
+        android:fillColor="#F48FB1"
+        android:pathData="M35,25 L39,25 L39,82 L35,82 Q29,82 29,76 L29,31 Q29,25 35,25 Z" />
+
+    <!-- Cute pink notebook lines -->
+    <path
+        android:fillColor="#F8BBD0"
+        android:pathData="M44,46 L69,46 L69,48.5 L44,48.5 Z" />
+    <path
+        android:fillColor="#F8BBD0"
+        android:pathData="M44,56 L69,56 L69,58.5 L44,58.5 Z" />
+    <path
+        android:fillColor="#F8BBD0"
+        android:pathData="M44,66 L62,66 L62,68.5 L44,68.5 Z" />
+
+    <!-- Little heart emblem on notebook -->
+    <path
+        android:fillColor="#F06292"
+        android:pathData="M56,40 C56,40 51,36.8 51,34.2 C51,32.6 52.3,31.5 53.7,31.5 C54.7,31.5 55.6,32.1 56,33 C56.4,32.1 57.3,31.5 58.3,31.5 C59.7,31.5 61,32.6 61,34.2 C61,36.8 56,40 56,40 Z" />
+
+    <!-- Ribbon bow tails -->
+    <path
+        android:fillColor="#EC407A"
+        android:pathData="M68,32 L61,42 L65,43 L69,34 Z" />
+    <path
+        android:fillColor="#EC407A"
+        android:pathData="M70,32 L77,42 L73,43 L69,34 Z" />
+
+    <!-- Ribbon bow loops -->
+    <path
+        android:fillColor="#F06292"
+        android:pathData="M69,30 C62,22 54,24 56,31 C57,36 63,36 69,31 Z" />
+    <path
+        android:fillColor="#F06292"
+        android:pathData="M69,30 C76,22 84,24 82,31 C81,36 75,36 69,31 Z" />
+
+    <!-- Ribbon bow knot -->
+    <path
+        android:fillColor="#D81B60"
+        android:pathData="M66,28 Q69,26 72,28 L72,33 Q69,35 66,33 Z" />
+
+    <!-- Cute sparkles -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M23,34 L24.5,37.5 L28,39 L24.5,40.5 L23,44 L21.5,40.5 L18,39 L21.5,37.5 Z" />
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M84,68 L85.3,71.2 L88.5,72.5 L85.3,73.8 L84,77 L82.7,73.8 L79.5,72.5 L82.7,71.2 Z" />
+</vector>
