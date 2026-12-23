@@ -1,5 +1,5 @@
 package com.fastnote.pad
-
+import kotlin.math.min
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
