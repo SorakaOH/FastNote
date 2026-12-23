@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -23,9 +24,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -75,11 +74,10 @@ class MainActivity : AppCompatActivity() {
         Color.parseColor("#FBC02D")  // Honey Gold
     )
     private val stampOptions = listOf("★", "♥", "✿", "✓", "🎀", "✨")
-    private val sizeOptions = listOf("S" to 3.5f, "M" to 6.5f, "L" to 11.5f)
-    private val alignLabels = listOf("Align: Right", "Align: Center", "Align: Left")
+    private val sizeOptions = listOf("S" to 3.5f, "M" to 6.0f, "L" to 11.0f)
+    private val alignLabels = listOf("Right", "Center", "Left")
 
     private lateinit var inkCanvas: InkCanvasView
-    private lateinit var pdfImageView: ImageView
     private lateinit var outputEditText: EditText
     private lateinit var statusText: TextView
     private lateinit var titleText: TextView
@@ -93,23 +91,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pdfTabPanel: HorizontalScrollView
     private lateinit var exportTabPanel: HorizontalScrollView
 
-    // Dynamic Draw toolbar controls
+    // Dynamic toolbar controls
     private val toolButtons = mutableMapOf<InkCanvasView.ToolMode, Button>()
     private val colorSwatchViews = mutableListOf<View>()
     private val sizeButtons = mutableListOf<Button>()
+    private lateinit var autoArabicBtn: Button
     private lateinit var snapBtn: Button
     private lateinit var neatBtn: Button
     private lateinit var paperBtn: Button
     private lateinit var stampCycleBtn: Button
     private lateinit var pageLabel: TextView
     private lateinit var closePdfBtn: Button
-    private lateinit var addPageBtn: Button
+    private lateinit var headerAddPageBtn: Button
+    private lateinit var tabAddPageBtn: Button
 
-    // Dynamic Arabic / Handwritten text style controls
+    // Text style controls (Size + B / I / U + Color + Font + Align)
     private lateinit var fontCycleBtn: Button
     private lateinit var fontSizeLabel: TextView
     private lateinit var boldBtn: Button
     private lateinit var italicBtn: Button
+    private lateinit var underlineBtn: Button
     private lateinit var alignBtn: Button
 
     private var activeTab = ActiveTab.DRAW
@@ -119,28 +120,28 @@ class MainActivity : AppCompatActivity() {
     private var shapeSnapOn = false
     private var currentNoteTitle = "My Study Note"
 
-    // Handwritten text style state
+    // Text style state
     private var textFontIndex = 0
     private var textSizeSp = 22f
     private var textBold = false
     private var textItalic = false
+    private var textUnderline = false
     private var textAlign = 0 // 0 = Right, 1 = Center, 2 = Left
 
-    // Multi-page & PDF state
+    // PDF background worker & compact LRU bitmap cache (UI thread owned)
     private val workerExecutor = Executors.newSingleThreadExecutor()
     private var pdfFileDescriptor: ParcelFileDescriptor? = null
     private var pdfRenderer: PdfRenderer? = null
-    private var currentPdfBitmap: Bitmap? = null
     private var isPdfOpen = false
-    private var currentPageIndex = 0
-    private var pageCount = 1
-    private val pageStrokes = mutableMapOf<Int, List<InkCanvasView.StrokeRecord>>()
-    private val pageTexts = mutableMapOf<Int, List<InkCanvasView.TextSticker>>()
+    private val pdfPageCache = LinkedHashMap<Int, Bitmap>(5, 0.75f, true)
+    private val pdfRenderingPages = mutableSetOf<Int>()
 
     // ML Kit Offline Arabic
     private var arabicModel: DigitalInkRecognitionModel? = null
     private var arabicRecognizer: DigitalInkRecognizer? = null
     private val remoteModelManager = RemoteModelManager.getInstance()
+    private var isArabicModelReady = false
+    private var isDownloadingArabicModel = false
 
     private val openPdfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -214,16 +215,20 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(colorHeaderPink)
-            setPadding(dp(12), dp(7), dp(10), dp(7))
+            setPadding(dp(10), dp(6), dp(8), dp(6))
         }
         titleText = TextView(this).apply {
             text = "🎀 FastNote • $currentNoteTitle"
-            textSize = 15f
+            textSize = 14.5f
             setTextColor(colorPlumText)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         header.addView(titleText)
+
+        headerAddPageBtn = makePillButton("+ Page") { addVerticalPage() }
+        header.addView(headerAddPageBtn)
+
         header.addView(makePillButton("↩") {
             if (!inkCanvas.undo()) setStatus("Nothing to undo")
         })
@@ -231,10 +236,8 @@ class MainActivity : AppCompatActivity() {
             if (!inkCanvas.redo()) setStatus("Nothing to redo")
         })
         header.addView(makePillButton("🗑️") {
-            inkCanvas.clearAll()
-            pageStrokes[currentPageIndex] = emptyList()
-            pageTexts[currentPageIndex] = emptyList()
-            setStatus("Page cleared ✨")
+            inkCanvas.clearCurrentPage()
+            setStatus("Cleared page ${inkCanvas.getCurrentVisiblePage() + 1} ✨")
         })
         header.addView(makePillButton("ع") {
             bottomPanel.visibility =
@@ -280,6 +283,21 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
 
+        autoArabicBtn = makePillButton("✨ Auto عربي: ON", active = true) {
+            val next = !inkCanvas.isAutoArabic()
+            inkCanvas.setAutoArabic(next)
+            autoArabicBtn.text = if (next) "✨ Auto عربي: ON" else "✨ Auto عربي: OFF"
+            styleButton(autoArabicBtn, next)
+            setStatus(
+                if (next) {
+                    "Auto-Arabic ON ✨ Write & pause 1s to turn into text"
+                } else {
+                    "Auto-Arabic OFF — freehand drawing mode"
+                }
+            )
+        }
+        penRow.addView(autoArabicBtn)
+
         val penSpecs = listOf(
             InkCanvasView.ToolMode.PEN to "✒️ Pen",
             InkCanvasView.ToolMode.FOUNTAIN to "🖋️ Fountain",
@@ -288,19 +306,19 @@ class MainActivity : AppCompatActivity() {
             InkCanvasView.ToolMode.HIGHLIGHTER to "🖍️ Highlight",
             InkCanvasView.ToolMode.STAMP to "🌸 Stamp",
             InkCanvasView.ToolMode.ERASER to "🧽 Eraser",
-            InkCanvasView.ToolMode.TEXT to "✋ Move Text"
+            InkCanvasView.ToolMode.TEXT to "✋ Move Text",
+            InkCanvasView.ToolMode.SCROLL to "👆 Slide"
         )
         for ((mode, label) in penSpecs) {
             val btn = makePillButton(label) {
                 inkCanvas.setMode(mode)
                 applySelectionStyles()
-                setStatus(
-                    if (mode == InkCanvasView.ToolMode.TEXT) {
-                        "Drag placed text anywhere ✨"
-                    } else {
-                        "$label selected"
-                    }
-                )
+                val hint = when (mode) {
+                    InkCanvasView.ToolMode.TEXT -> "Drag text anywhere or tap to restyle ✨"
+                    InkCanvasView.ToolMode.SCROLL -> "Slide vertically with 1 finger (or 2 fingers anytime)"
+                    else -> "$label selected (2 fingers slide pages vertically)"
+                }
+                setStatus(hint)
             }
             toolButtons[mode] = btn
             penRow.addView(btn)
@@ -313,7 +331,7 @@ class MainActivity : AppCompatActivity() {
             inkCanvas.setStamp(sym)
             inkCanvas.setMode(InkCanvasView.ToolMode.STAMP)
             applySelectionStyles()
-            setStatus("Tap canvas to place $sym")
+            setStatus("Tap any page to place $sym")
         }
         penRow.addView(stampCycleBtn)
 
@@ -329,7 +347,7 @@ class MainActivity : AppCompatActivity() {
         penScroll.addView(penRow)
         drawTabPanel.addView(penScroll)
 
-        // Row 2: Color Swatches + Sizes + Neatness + Restyle Ink + Paper
+        // Row 2: Color Swatches + Sizes + Neatness + Paper
         val styleScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val styleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -349,9 +367,7 @@ class MainActivity : AppCompatActivity() {
                         inkCanvas.setMode(InkCanvasView.ToolMode.PEN)
                     }
                     applySelectionStyles()
-                    applyTextStyleToBoxAndSelection(
-                        updateCanvasSticker = (inkCanvas.getMode() == InkCanvasView.ToolMode.TEXT)
-                    )
+                    applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
                 }
             }
             colorSwatchViews.add(dot)
@@ -378,30 +394,29 @@ class MainActivity : AppCompatActivity() {
             inkCanvas.setNeatLevel(next)
             neatBtn.text = "〰️ Neat: ${next.label}"
             styleButton(neatBtn, next != InkCanvasView.NeatLevel.OFF)
-            setStatus("Auto-smooth handwriting: ${next.label}")
+            setStatus("Ink smoothing: ${next.label}")
         }
         styleButton(neatBtn, true)
         styleRow.addView(neatBtn)
 
         styleRow.addView(makePillButton("✨ Neatify") {
-            val n = inkCanvas.neatifyAllStrokes()
-            setStatus(if (n > 0) "Smoothed $n handwritten strokes ✨" else "Draw something first")
+            val n = inkCanvas.neatifyCurrentPage()
+            setStatus(if (n > 0) "Smoothed $n strokes ✨" else "Draw strokes first")
         })
 
         styleRow.addView(makePillButton("🎨 Recolor Ink") {
-            val col = inkPalette[selectedColorIndex]
-            val n = inkCanvas.recolorAllStrokes(col)
-            setStatus(if (n > 0) "Recolored $n strokes ✨" else "Nothing to recolor")
+            val n = inkCanvas.recolorCurrentPage(inkPalette[selectedColorIndex])
+            setStatus(if (n > 0) "Recolored $n strokes ✨" else "No ink on this page")
         })
 
         styleRow.addView(makePillButton("Ink −") {
-            inkCanvas.scaleAllStrokeWidths(0.84f)
-            setStatus("Made handwriting thinner")
+            inkCanvas.scaleCurrentPageStrokeWidths(0.84f)
+            setStatus("Thinner ink")
         })
 
         styleRow.addView(makePillButton("Ink +") {
-            inkCanvas.scaleAllStrokeWidths(1.18f)
-            setStatus("Made handwriting bolder")
+            inkCanvas.scaleCurrentPageStrokeWidths(1.18f)
+            setStatus("Bolder ink")
         })
 
         paperBtn = makePillButton("🗒️ Pink Lined") {
@@ -431,7 +446,9 @@ class MainActivity : AppCompatActivity() {
         pdfRow.addView(makePillButton("📂 Open PDF") {
             openPdfLauncher.launch(arrayOf("application/pdf"))
         })
-        pdfRow.addView(makePillButton("◀") { changePage(-1) })
+        pdfRow.addView(makePillButton("▲") {
+            inkCanvas.scrollToPage(inkCanvas.getCurrentVisiblePage() - 1)
+        })
         pageLabel = TextView(this).apply {
             text = "1 / 1"
             textSize = 13f
@@ -440,17 +457,19 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), 0, dp(8), 0)
         }
         pdfRow.addView(pageLabel)
-        pdfRow.addView(makePillButton("▶") { changePage(1) })
-        addPageBtn = makePillButton("+ Page") { addBlankPage() }
-        pdfRow.addView(addPageBtn)
+        pdfRow.addView(makePillButton("▼") {
+            inkCanvas.scrollToPage(inkCanvas.getCurrentVisiblePage() + 1)
+        })
+        tabAddPageBtn = makePillButton("+ Page") { addVerticalPage() }
+        pdfRow.addView(tabAddPageBtn)
         closePdfBtn = makePillButton("✕ Close PDF") { closePdfToBlank() }.apply {
             visibility = View.GONE
         }
         pdfRow.addView(closePdfBtn)
-        pdfRow.addView(makePillButton("✨ → عربي", active = true) { recognizeArabic() })
-        pdfRow.addView(makePillButton("📌 Place on Page") { placeArabicOnCanvas() })
+        pdfRow.addView(makePillButton("✨ Convert Page → عربي", active = true) {
+            convertCurrentPageManually()
+        })
         pdfRow.addView(makePillButton("📋 Copy") { copyRecognizedText() })
-        pdfRow.addView(makePillButton("🧹 Clear Box") { outputEditText.setText("") })
 
         pdfTabPanel.addView(pdfRow)
         root.addView(pdfTabPanel)
@@ -476,57 +495,41 @@ class MainActivity : AppCompatActivity() {
         exportTabPanel.addView(exportRow)
         root.addView(exportTabPanel)
 
-        // 4. Canvas + PDF Workspace
-        val workspaceFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#FCE4EC"))
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-        }
-        val innerCanvasContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.WHITE)
-        }
-        pdfImageView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(Color.WHITE)
-        }
+        // 4. Vertical Sliding Notebook Canvas
         inkCanvas = InkCanvasView(this).apply {
             setInkColor(inkPalette[selectedColorIndex])
             setStrokeSize(sizeOptions[selectedSizeIndex].second)
-            onStickerSelected = { s ->
+
+            onAutoInkReady = { batch ->
+                recognizeBatchAndReplace(batch)
+            }
+            onVisiblePageChanged = { visPage, total ->
+                pageLabel.text = "${visPage + 1} / $total"
+            }
+            onStickerSelected = { _, s ->
                 textFontIndex = s.fontIndex
                 textSizeSp = s.sizeSp
                 textBold = s.bold
                 textItalic = s.italic
+                textUnderline = s.underline
                 textAlign = s.align
                 val foundColor = inkPalette.indexOf(s.color)
                 if (foundColor >= 0) selectedColorIndex = foundColor
+                outputEditText.setText(s.text)
+                outputEditText.setSelection(s.text.length)
                 applySelectionStyles()
                 applyTextStyleToBoxAndSelection(updateCanvasSticker = false)
-                setStatus("Selected text — adjust style or drag ✨")
+                setStatus("Selected text — change Size, B/I/U, or Color ✨")
+            }
+            pdfBitmapProvider = { pageIdx ->
+                pdfPageCache[pageIdx]
+            }
+            onRequestPdfPage = { pageIdx ->
+                requestPdfPageRender(pageIdx)
             }
         }
-        innerCanvasContainer.addView(
-            pdfImageView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        innerCanvasContainer.addView(
-            inkCanvas,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        workspaceFrame.addView(
-            innerCanvasContainer,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
         root.addView(
-            workspaceFrame,
+            inkCanvas,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -534,21 +537,20 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 5. Bottom Collapsible Handwritten-Style Text Bar
+        // 5. Bottom Collapsible Text Style Bar (Size + B / I / U + Color + Edit)
         bottomPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(colorBgBlush)
             setPadding(dp(10), dp(4), dp(10), dp(8))
         }
         statusText = TextView(this).apply {
-            text = "Ready ✨ Silky smooth ink ON (Neat)"
+            text = "✨ Auto-Arabic ON — write with Pen & pause 1s • 2 fingers slide pages"
             textSize = 11.5f
             setTextColor(colorPlumText)
             setPadding(dp(2), 0, dp(2), dp(2))
         }
         bottomPanel.addView(statusText)
 
-        // Font / Size / Bold / Italic / Align / Place controls
         val textCtrlScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val textCtrlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -556,15 +558,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(2), 0, dp(4))
         }
 
-        fontCycleBtn = makePillButton("Font: ${InkCanvasView.fontStyles[textFontIndex].label}") {
-            textFontIndex = (textFontIndex + 1) % InkCanvasView.fontStyles.size
-            applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
-            setStatus("Font: ${InkCanvasView.fontStyles[textFontIndex].label}")
-        }
-        textCtrlRow.addView(fontCycleBtn)
-
         textCtrlRow.addView(makePillButton("A−") {
-            textSizeSp = (textSizeSp - 3f).coerceAtLeast(14f)
+            textSizeSp = (textSizeSp - 3f).coerceAtLeast(12f)
             applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
         })
         fontSizeLabel = TextView(this).apply {
@@ -572,25 +567,44 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             setTextColor(colorPlumText)
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(dp(5), 0, dp(5), 0)
+            setPadding(dp(4), 0, dp(4), 0)
         }
         textCtrlRow.addView(fontSizeLabel)
         textCtrlRow.addView(makePillButton("A+") {
-            textSizeSp = (textSizeSp + 3f).coerceAtMost(48f)
+            textSizeSp = (textSizeSp + 3f).coerceAtMost(54f)
             applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
         })
 
         boldBtn = makePillButton("B") {
             textBold = !textBold
             applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
-        }
+        }.apply { typeface = Typeface.DEFAULT_BOLD }
         textCtrlRow.addView(boldBtn)
 
         italicBtn = makePillButton("I") {
             textItalic = !textItalic
             applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
-        }
+        }.apply { typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC) }
         textCtrlRow.addView(italicBtn)
+
+        underlineBtn = makePillButton("U") {
+            textUnderline = !textUnderline
+            applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
+        }.apply { paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG }
+        textCtrlRow.addView(underlineBtn)
+
+        textCtrlRow.addView(makePillButton("🎨 Color") {
+            selectedColorIndex = (selectedColorIndex + 1) % inkPalette.size
+            inkCanvas.setInkColor(inkPalette[selectedColorIndex])
+            applySelectionStyles()
+            applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
+        })
+
+        fontCycleBtn = makePillButton(InkCanvasView.fontStyles[textFontIndex].label) {
+            textFontIndex = (textFontIndex + 1) % InkCanvasView.fontStyles.size
+            applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
+        }
+        textCtrlRow.addView(fontCycleBtn)
 
         alignBtn = makePillButton(alignLabels[textAlign]) {
             textAlign = (textAlign + 1) % alignLabels.size
@@ -598,21 +612,25 @@ class MainActivity : AppCompatActivity() {
         }
         textCtrlRow.addView(alignBtn)
 
-        textCtrlRow.addView(makePillButton("🎨 Text Color") {
-            selectedColorIndex = (selectedColorIndex + 1) % inkPalette.size
-            applySelectionStyles()
-            applyTextStyleToBoxAndSelection(updateCanvasSticker = true)
+        textCtrlRow.addView(makePillButton("✏️ Apply") {
+            val txt = outputEditText.text.toString().trim()
+            if (txt.isEmpty()) return@makePillButton
+            if (inkCanvas.updateSelectedStickerText(txt)) {
+                setStatus("Updated text on page ✨")
+            } else {
+                placeBoxTextOnCanvas()
+            }
         })
 
         textCtrlRow.addView(makePillButton("📌 Place", active = true) {
-            placeArabicOnCanvas()
+            placeBoxTextOnCanvas()
         })
 
-        textCtrlRow.addView(makePillButton("✕ Del Text") {
-            if (inkCanvas.deleteSelectedOrLastSticker()) {
-                setStatus("Removed placed text")
+        textCtrlRow.addView(makePillButton("✕ Del") {
+            if (inkCanvas.deleteSelectedSticker()) {
+                setStatus("Deleted text")
             } else {
-                setStatus("No placed text to remove")
+                setStatus("No text selected")
             }
         })
 
@@ -620,13 +638,13 @@ class MainActivity : AppCompatActivity() {
         bottomPanel.addView(textCtrlScroll)
 
         outputEditText = EditText(this).apply {
-            hint = "✨ اكتب أو حوّل خطك هنا..."
+            hint = "✨ النص العربي يظهر هنا للتعديل أو التنسيق..."
             setHintTextColor(colorRoseSoft)
             textDirection = View.TEXT_DIRECTION_RTL
             minLines = 1
-            maxLines = 3
+            maxLines = 2
             background = makePillBg(Color.WHITE, colorPillBorder, radiusDp = 12)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
         bottomPanel.addView(
             outputEditText,
@@ -689,21 +707,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         titleText.text = "🎀 FastNote • $currentNoteTitle"
-        pageLabel.text = "${currentPageIndex + 1} / $pageCount"
+        pageLabel.text = "${inkCanvas.getCurrentVisiblePage() + 1} / ${inkCanvas.getPageCount()}"
     }
 
     private fun applyTextStyleToBoxAndSelection(updateCanvasSticker: Boolean) {
         val currentCol = inkPalette[selectedColorIndex]
         val tf = InkCanvasView.resolveTypeface(textFontIndex, textBold, textItalic)
-        fontCycleBtn.text = "Font: ${InkCanvasView.fontStyles[textFontIndex].label}"
+        fontCycleBtn.text = InkCanvasView.fontStyles[textFontIndex].label
         fontSizeLabel.text = "${textSizeSp.toInt()}pt"
         styleButton(boldBtn, textBold)
         styleButton(italicBtn, textItalic)
+        styleButton(underlineBtn, textUnderline)
         alignBtn.text = alignLabels[textAlign]
 
         outputEditText.typeface = tf
         outputEditText.setTextColor(currentCol)
-        outputEditText.textSize = textSizeSp.coerceAtMost(30f)
+        outputEditText.textSize = textSizeSp.coerceAtMost(28f)
+        outputEditText.paintFlags = if (textUnderline) {
+            outputEditText.paintFlags or Paint.UNDERLINE_TEXT_FLAG
+        } else {
+            outputEditText.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
+        }
         outputEditText.gravity = when (textAlign) {
             1 -> Gravity.CENTER_HORIZONTAL or Gravity.TOP
             2 -> Gravity.LEFT or Gravity.TOP
@@ -711,34 +735,268 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (updateCanvasSticker) {
-            inkCanvas.updateSelectedSticker(
+            inkCanvas.updateSelectedStickerStyle(
                 fontIndex = textFontIndex,
                 sizeSp = textSizeSp,
                 color = currentCol,
                 bold = textBold,
                 italic = textItalic,
+                underline = textUnderline,
                 align = textAlign
             )
         }
     }
 
-    private fun placeArabicOnCanvas() {
+    private fun placeBoxTextOnCanvas() {
         val txt = outputEditText.text.toString().trim()
         if (txt.isEmpty()) {
-            Toast.makeText(this, "Type or convert Arabic text first ✨", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Type or write Arabic first ✨", Toast.LENGTH_SHORT).show()
             return
         }
-        inkCanvas.addTextSticker(
+        inkCanvas.addTextStickerOnVisiblePage(
             text = txt,
             fontIndex = textFontIndex,
             sizeSp = textSizeSp,
             color = inkPalette[selectedColorIndex],
             bold = textBold,
             italic = textItalic,
+            underline = textUnderline,
             align = textAlign
         )
+        setStatus("Placed! Restyle with Size, B/I/U, Color or use ✋ Move Text ✨")
+    }
+
+    private fun addVerticalPage() {
+        if (isPdfOpen) return
+        val total = inkCanvas.addBlankPage()
         applySelectionStyles()
-        setStatus("Placed! Drag anywhere, or restyle font/size/color ✨")
+        setStatus("Added page $total — slide vertically anytime ✨")
+    }
+
+    // ==================== AUTO-ARABIC RECOGNITION ====================
+
+    private fun initArabicRecognizer() {
+        val identifier = try {
+            DigitalInkRecognitionModelIdentifier.fromLanguageTag("ar")
+        } catch (_: Exception) {
+            null
+        } ?: return
+        val model = DigitalInkRecognitionModel.builder(identifier).build()
+        arabicModel = model
+        val options = DigitalInkRecognizerOptions.builder(model).build()
+        arabicRecognizer = DigitalInkRecognition.getClient(options)
+
+        // Pre-check if model is already cached offline
+        remoteModelManager.isModelDownloaded(model)
+            .addOnSuccessListener { downloaded ->
+                isArabicModelReady = downloaded
+            }
+    }
+
+    private fun convertCurrentPageManually() {
+        val batch = inkCanvas.exportCurrentPageInk()
+        if (batch == null) {
+            Toast.makeText(this, "Write something with a pen first ✒️", Toast.LENGTH_SHORT).show()
+            return
+        }
+        recognizeBatchAndReplace(batch)
+    }
+
+    private fun recognizeBatchAndReplace(batch: InkCanvasView.InkBatch) {
+        val model = arabicModel ?: return
+        val recognizer = arabicRecognizer ?: return
+
+        if (isArabicModelReady) {
+            runRecognitionForBatch(recognizer, batch)
+            return
+        }
+
+        if (isDownloadingArabicModel) {
+            setStatus("Downloading Arabic model (~20 MB)... keep Wi-Fi on")
+            return
+        }
+
+        setStatus("Checking offline Arabic model...")
+        remoteModelManager.isModelDownloaded(model)
+            .addOnSuccessListener { downloaded ->
+                if (downloaded) {
+                    isArabicModelReady = true
+                    runRecognitionForBatch(recognizer, batch)
+                } else {
+                    isDownloadingArabicModel = true
+                    setStatus("Downloading offline Arabic model (~20 MB, one-time)...")
+                    remoteModelManager.download(model, DownloadConditions.Builder().build())
+                        .addOnSuccessListener {
+                            isDownloadingArabicModel = false
+                            isArabicModelReady = true
+                            setStatus("Arabic model ready (offline) ✨")
+                            runRecognitionForBatch(recognizer, batch)
+                        }
+                        .addOnFailureListener { e ->
+                            isDownloadingArabicModel = false
+                            setStatus("Arabic model download failed: ${e.localizedMessage}")
+                        }
+                }
+            }
+            .addOnFailureListener { e ->
+                setStatus("Model check failed: ${e.localizedMessage}")
+            }
+    }
+
+    private fun runRecognitionForBatch(
+        recognizer: DigitalInkRecognizer,
+        batch: InkCanvasView.InkBatch
+    ) {
+        setStatus("Converting handwriting to Arabic...")
+        recognizer.recognize(batch.ink)
+            .addOnSuccessListener { result ->
+                val text = result.candidates.firstOrNull()?.text?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    inkCanvas.replaceStrokesWithText(
+                        pageIndex = batch.pageIndex,
+                        strokeIds = batch.strokeIds,
+                        text = text,
+                        bounds = batch.bounds,
+                        fontIndex = textFontIndex,
+                        sizeSp = textSizeSp,
+                        color = inkPalette[selectedColorIndex],
+                        bold = textBold,
+                        italic = textItalic,
+                        underline = textUnderline,
+                        align = textAlign
+                    )
+                    outputEditText.setText(text)
+                    outputEditText.setSelection(text.length)
+                    setStatus("✨ Converted! Tap B / I / U, A− / A+, or a color to style it")
+                } else {
+                    setStatus("Couldn't read that — strokes kept on page")
+                }
+            }
+            .addOnFailureListener { e ->
+                setStatus("Recognition failed: ${e.localizedMessage}")
+            }
+    }
+
+    private fun copyRecognizedText() {
+        val text = outputEditText.text.toString()
+        if (text.isBlank()) return
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("Arabic Note", text))
+        Toast.makeText(this, "Copied 📋", Toast.LENGTH_SHORT).show()
+    }
+
+    // ==================== VERTICAL PDF VIEWER ====================
+
+    private fun openPdf(uri: Uri) {
+        setStatus("Opening PDF...")
+        workerExecutor.execute {
+            try {
+                closePdfResources()
+                val fd = contentResolver.openFileDescriptor(uri, "r") ?: return@execute
+                val renderer = PdfRenderer(fd)
+                val count = renderer.pageCount.coerceAtLeast(1)
+                var aspect = 1.32f
+                val firstPage = renderer.openPage(0)
+                try {
+                    if (firstPage.width > 0) {
+                        aspect = firstPage.height.toFloat() / firstPage.width.toFloat()
+                    }
+                } finally {
+                    firstPage.close()
+                }
+                pdfFileDescriptor = fd
+                pdfRenderer = renderer
+
+                runOnUiThread {
+                    clearPdfBitmapCache()
+                    isPdfOpen = true
+                    closePdfBtn.visibility = View.VISIBLE
+                    headerAddPageBtn.visibility = View.GONE
+                    tabAddPageBtn.visibility = View.GONE
+                    inkCanvas.setDocumentPages(count, pdfMode = true, aspectRatio = aspect)
+                    applySelectionStyles()
+                    setStatus("Opened $count-page PDF — slide vertically with 2 fingers or 👆 Slide ✨")
+                }
+            } catch (e: Exception) {
+                runOnUiThread { setStatus("Could not open PDF: ${e.localizedMessage}") }
+            }
+        }
+    }
+
+    private fun closePdfToBlank() {
+        isPdfOpen = false
+        clearPdfBitmapCache()
+        workerExecutor.execute { closePdfResources() }
+        closePdfBtn.visibility = View.GONE
+        headerAddPageBtn.visibility = View.VISIBLE
+        tabAddPageBtn.visibility = View.VISIBLE
+        inkCanvas.setDocumentPages(1, pdfMode = false, aspectRatio = 1.32f)
+        applySelectionStyles()
+        setStatus("Back to vertical notebook paper ✨")
+    }
+
+    private fun requestPdfPageRender(pageIdx: Int) {
+        if (!isPdfOpen || pdfPageCache.containsKey(pageIdx) || pdfRenderingPages.contains(pageIdx)) return
+        pdfRenderingPages.add(pageIdx)
+        val targetWidth = inkCanvas.getPageWidthPx().coerceIn(540, 960)
+
+        workerExecutor.execute {
+            val renderer = pdfRenderer
+            if (renderer == null || pageIdx < 0 || pageIdx >= renderer.pageCount) {
+                runOnUiThread { pdfRenderingPages.remove(pageIdx) }
+                return@execute
+            }
+
+            var bmp: Bitmap? = null
+            try {
+                val page = renderer.openPage(pageIdx)
+                try {
+                    val targetHeight = (targetWidth.toFloat() * page.height / page.width)
+                        .toInt().coerceAtLeast(1)
+                    bmp = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                } finally {
+                    page.close()
+                }
+            } catch (_: Exception) {
+                bmp?.recycle()
+                bmp = null
+            }
+
+            val finishedBmp = bmp
+            runOnUiThread {
+                pdfRenderingPages.remove(pageIdx)
+                if (finishedBmp == null) return@runOnUiThread
+                if (!isPdfOpen || isFinishing || isDestroyed) {
+                    finishedBmp.recycle()
+                    return@runOnUiThread
+                }
+                pdfPageCache[pageIdx] = finishedBmp
+                while (pdfPageCache.size > 4) {
+                    val it = pdfPageCache.entries.iterator()
+                    val oldest = it.next()
+                    it.remove()
+                    oldest.value.recycle()
+                }
+                inkCanvas.invalidate()
+            }
+        }
+    }
+
+    private fun clearPdfBitmapCache() {
+        pdfRenderingPages.clear()
+        for (bmp in pdfPageCache.values) {
+            bmp.recycle()
+        }
+        pdfPageCache.clear()
+    }
+
+    private fun closePdfResources() {
+        try { pdfRenderer?.close() } catch (_: Exception) {}
+        try { pdfFileDescriptor?.close() } catch (_: Exception) {}
+        pdfRenderer = null
+        pdfFileDescriptor = null
     }
 
     // ==================== SAVE & LOAD NOTES ====================
@@ -768,14 +1026,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveNoteToStorage(title: String) {
-        pageStrokes[currentPageIndex] = inkCanvas.getStrokesSnapshot()
-        pageTexts[currentPageIndex] = inkCanvas.getTextStickersSnapshot()
         currentNoteTitle = title
         applySelectionStyles()
 
-        val pagesCopy = HashMap<Int, List<InkCanvasView.StrokeRecord>>(pageStrokes)
-        val textsCopy = HashMap<Int, List<InkCanvasView.TextSticker>>(pageTexts)
-        val totalPages = pageCount
+        val strokesCopy = inkCanvas.getAllStrokesSnapshot()
+        val textsCopy = inkCanvas.getAllTextsSnapshot()
+        val totalPages = inkCanvas.getPageCount()
         val paper = inkCanvas.getPaperStyle().name
         val arabic = outputEditText.text.toString()
 
@@ -789,7 +1045,7 @@ class MainActivity : AppCompatActivity() {
                 rootObj.put("pageCount", totalPages)
 
                 val pagesObj = JSONObject()
-                for ((idx, list) in pagesCopy) {
+                for ((idx, list) in strokesCopy) {
                     pagesObj.put(idx.toString(), InkCanvasView.strokesToJson(list))
                 }
                 rootObj.put("pages", pagesObj)
@@ -864,8 +1120,7 @@ class MainActivity : AppCompatActivity() {
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val idx = k.toIntOrNull() ?: continue
-                    val arr = pagesObj.optJSONArray(k) ?: JSONArray()
-                    loadedStrokes[idx] = InkCanvasView.strokesFromJson(arr)
+                    loadedStrokes[idx] = InkCanvasView.strokesFromJson(pagesObj.optJSONArray(k) ?: JSONArray())
                 }
 
                 val textsObj = rootObj.optJSONObject("pageTexts") ?: JSONObject()
@@ -874,31 +1129,21 @@ class MainActivity : AppCompatActivity() {
                 while (tKeys.hasNext()) {
                     val k = tKeys.next()
                     val idx = k.toIntOrNull() ?: continue
-                    val arr = textsObj.optJSONArray(k) ?: JSONArray()
-                    loadedTexts[idx] = InkCanvasView.stickersFromJson(arr)
+                    loadedTexts[idx] = InkCanvasView.stickersFromJson(textsObj.optJSONArray(k) ?: JSONArray())
                 }
 
                 closePdfResources()
                 runOnUiThread {
                     isPdfOpen = false
-                    pdfImageView.setImageDrawable(null)
-                    currentPdfBitmap?.recycle()
-                    currentPdfBitmap = null
+                    clearPdfBitmapCache()
                     closePdfBtn.visibility = View.GONE
-                    addPageBtn.visibility = View.VISIBLE
+                    headerAddPageBtn.visibility = View.VISIBLE
+                    tabAddPageBtn.visibility = View.VISIBLE
 
                     currentNoteTitle = title
-                    pageCount = loadedPageCount
-                    currentPageIndex = 0
-                    pageStrokes.clear()
-                    pageStrokes.putAll(loadedStrokes)
-                    pageTexts.clear()
-                    pageTexts.putAll(loadedTexts)
-
-                    inkCanvas.setShowPaperBackground(true)
                     inkCanvas.setPaperStyle(paper)
                     paperBtn.text = "🗒️ ${paper.label}"
-                    inkCanvas.loadPageContent(pageStrokes[0].orEmpty(), pageTexts[0].orEmpty())
+                    inkCanvas.loadAllPages(loadedPageCount, loadedStrokes, loadedTexts)
                     outputEditText.setText(arabic)
                     applySelectionStyles()
                     setStatus("Opened \"$title\" ✨")
@@ -912,14 +1157,9 @@ class MainActivity : AppCompatActivity() {
     private fun startNewNote() {
         closePdfToBlank()
         currentNoteTitle = "Note ${SimpleDateFormat("HHmm", Locale.US).format(Date())}"
-        pageCount = 1
-        currentPageIndex = 0
-        pageStrokes.clear()
-        pageTexts.clear()
-        inkCanvas.clearAll()
         outputEditText.setText("")
         applySelectionStyles()
-        setStatus("Started a fresh notebook ✨")
+        setStatus("Started a fresh vertical notebook ✨")
     }
 
     // ==================== EXPORT PNG / PDF / TXT ====================
@@ -960,17 +1200,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportCurrentPagePng() {
-        val w = inkCanvas.width.coerceAtLeast(720)
-        val h = inkCanvas.height.coerceAtLeast(960)
-        val strokesSnapshot = inkCanvas.getStrokesSnapshot()
-        val textsSnapshot = inkCanvas.getTextStickersSnapshot()
+        val pageIdx = inkCanvas.getCurrentVisiblePage()
+        val w = inkCanvas.getPageWidthPx().coerceAtLeast(720)
+        val h = inkCanvas.getPageHeightPx().coerceAtLeast(950)
+        val strokesSnapshot = inkCanvas.getAllStrokesSnapshot()[pageIdx].orEmpty()
+        val textsSnapshot = inkCanvas.getAllTextsSnapshot()[pageIdx].orEmpty()
         val paper = inkCanvas.getPaperStyle()
         val pdfOpenNow = isPdfOpen
-        val pageIdx = currentPageIndex
         val dm = resources.displayMetrics
         val fileName = "${safeFilePrefix()}_p${pageIdx + 1}.png"
 
-        setStatus("Exporting PNG...")
+        setStatus("Exporting page ${pageIdx + 1} as PNG...")
         workerExecutor.execute {
             val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val inkLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -988,7 +1228,7 @@ class MainActivity : AppCompatActivity() {
                     InkCanvasView.drawStrokeRecord(inkCanvasTemp, rec)
                 }
                 outCanvas.drawBitmap(inkLayer, 0f, 0f, null)
-                InkCanvasView.drawTextStickers(outCanvas, w, textsSnapshot, dm, -1)
+                InkCanvasView.drawTextStickers(outCanvas, w, textsSnapshot, dm, -1L)
 
                 val savedPath = writeExportFile(fileName, "image/png") { stream ->
                     outBmp.compress(Bitmap.CompressFormat.PNG, 100, stream)
@@ -1007,13 +1247,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportAllPagesPdf() {
-        pageStrokes[currentPageIndex] = inkCanvas.getStrokesSnapshot()
-        pageTexts[currentPageIndex] = inkCanvas.getTextStickersSnapshot()
-        val allPagesCopy = HashMap<Int, List<InkCanvasView.StrokeRecord>>(pageStrokes)
-        val allTextsCopy = HashMap<Int, List<InkCanvasView.TextSticker>>(pageTexts)
-        val w = inkCanvas.width.coerceAtLeast(720)
-        val h = inkCanvas.height.coerceAtLeast(960)
-        val total = pageCount
+        val allStrokes = inkCanvas.getAllStrokesSnapshot()
+        val allTexts = inkCanvas.getAllTextsSnapshot()
+        val w = inkCanvas.getPageWidthPx().coerceAtLeast(720)
+        val h = inkCanvas.getPageHeightPx().coerceAtLeast(950)
+        val total = inkCanvas.getPageCount()
         val paper = inkCanvas.getPaperStyle()
         val pdfOpenNow = isPdfOpen
         val dm = resources.displayMetrics
@@ -1035,7 +1273,7 @@ class MainActivity : AppCompatActivity() {
                         InkCanvasView.drawPaperBackground(cvs, w, h, paper)
                     }
 
-                    val strokesForPage = allPagesCopy[i].orEmpty()
+                    val strokesForPage = allStrokes[i].orEmpty()
                     if (strokesForPage.isNotEmpty()) {
                         val inkLayer = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         try {
@@ -1049,9 +1287,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    val textsForPage = allTextsCopy[i].orEmpty()
+                    val textsForPage = allTexts[i].orEmpty()
                     if (textsForPage.isNotEmpty()) {
-                        InkCanvasView.drawTextStickers(cvs, w, textsForPage, dm, -1)
+                        InkCanvasView.drawTextStickers(cvs, w, textsForPage, dm, -1L)
                     }
 
                     pdfDoc.finishPage(pdfPage)
@@ -1073,8 +1311,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportArabicTxt() {
-        val text = outputEditText.text.toString()
-        if (text.isBlank()) {
+        val allTexts = inkCanvas.getAllTextsSnapshot()
+        val combined = buildString {
+            val sortedPages = allTexts.keys.sorted()
+            for (p in sortedPages) {
+                val stickers = allTexts[p].orEmpty()
+                if (stickers.isNotEmpty()) {
+                    for (s in stickers) {
+                        appendLine(s.text)
+                    }
+                    appendLine()
+                }
+            }
+            val boxText = outputEditText.text.toString().trim()
+            if (isBlank() && boxText.isNotEmpty()) {
+                append(boxText)
+            }
+        }.trim()
+
+        if (combined.isBlank()) {
             Toast.makeText(this, "No Arabic text to export yet", Toast.LENGTH_SHORT).show()
             return
         }
@@ -1082,7 +1337,7 @@ class MainActivity : AppCompatActivity() {
         workerExecutor.execute {
             try {
                 val savedPath = writeExportFile(fileName, "text/plain") { stream ->
-                    stream.write(text.toByteArray(Charsets.UTF_8))
+                    stream.write(combined.toByteArray(Charsets.UTF_8))
                 }
                 runOnUiThread {
                     setStatus("Exported text → $savedPath ✨")
@@ -1115,207 +1370,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== MULTI-PAGE & PDF VIEWER ====================
-
-    private fun addBlankPage() {
-        if (isPdfOpen) return
-        pageStrokes[currentPageIndex] = inkCanvas.getStrokesSnapshot()
-        pageTexts[currentPageIndex] = inkCanvas.getTextStickersSnapshot()
-        pageCount += 1
-        currentPageIndex = pageCount - 1
-        inkCanvas.loadPageContent(emptyList(), emptyList())
-        applySelectionStyles()
-        setStatus("Added page $pageCount ✨")
-    }
-
-    private fun changePage(delta: Int) {
-        if (pageCount <= 1) return
-        val next = (currentPageIndex + delta).coerceIn(0, pageCount - 1)
-        if (next == currentPageIndex) return
-
-        pageStrokes[currentPageIndex] = inkCanvas.getStrokesSnapshot()
-        pageTexts[currentPageIndex] = inkCanvas.getTextStickersSnapshot()
-        currentPageIndex = next
-        inkCanvas.loadPageContent(
-            pageStrokes[currentPageIndex].orEmpty(),
-            pageTexts[currentPageIndex].orEmpty()
-        )
-        applySelectionStyles()
-        if (isPdfOpen) {
-            renderCurrentPdfPage()
-        } else {
-            setStatus("Page ${currentPageIndex + 1} of $pageCount")
-        }
-    }
-
-    private fun openPdf(uri: Uri) {
-        setStatus("Opening PDF...")
-        pageStrokes.clear()
-        pageTexts.clear()
-        workerExecutor.execute {
-            try {
-                closePdfResources()
-                val fd = contentResolver.openFileDescriptor(uri, "r") ?: return@execute
-                val renderer = PdfRenderer(fd)
-                pdfFileDescriptor = fd
-                pdfRenderer = renderer
-                val count = renderer.pageCount.coerceAtLeast(1)
-                runOnUiThread {
-                    isPdfOpen = true
-                    pageCount = count
-                    currentPageIndex = 0
-                    closePdfBtn.visibility = View.VISIBLE
-                    addPageBtn.visibility = View.GONE
-                    inkCanvas.setShowPaperBackground(false)
-                    inkCanvas.clearAll()
-                    applySelectionStyles()
-                    renderCurrentPdfPage()
-                }
-            } catch (e: Exception) {
-                runOnUiThread { setStatus("Could not open PDF: ${e.localizedMessage}") }
-            }
-        }
-    }
-
-    private fun closePdfToBlank() {
-        workerExecutor.execute { closePdfResources() }
-        isPdfOpen = false
-        pdfImageView.setImageDrawable(null)
-        currentPdfBitmap?.recycle()
-        currentPdfBitmap = null
-        closePdfBtn.visibility = View.GONE
-        addPageBtn.visibility = View.VISIBLE
-        pageCount = 1
-        currentPageIndex = 0
-        pageStrokes.clear()
-        pageTexts.clear()
-        inkCanvas.setShowPaperBackground(true)
-        inkCanvas.clearAll()
-        applySelectionStyles()
-        setStatus("Back to notebook paper ✨")
-    }
-
-    private fun renderCurrentPdfPage() {
-        val pageIdx = currentPageIndex
-        val total = pageCount
-        // Capped at 1080px for fast rendering and lower RAM use on budget tablets
-        val targetWidth = resources.displayMetrics.widthPixels.coerceIn(640, 1080)
-
-        workerExecutor.execute {
-            val renderer = pdfRenderer ?: return@execute
-            if (pageIdx < 0 || pageIdx >= renderer.pageCount) return@execute
-
-            val page = renderer.openPage(pageIdx)
-            val bitmap: Bitmap
-            try {
-                val targetHeight = (targetWidth.toFloat() * page.height / page.width)
-                    .toInt().coerceAtLeast(1)
-                bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-                bitmap.eraseColor(Color.WHITE)
-                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-            } finally {
-                page.close()
-            }
-
-            runOnUiThread {
-                if (isFinishing || isDestroyed) {
-                    bitmap.recycle()
-                    return@runOnUiThread
-                }
-                val old = currentPdfBitmap
-                currentPdfBitmap = bitmap
-                pdfImageView.setImageBitmap(bitmap)
-                old?.recycle()
-                applySelectionStyles()
-                setStatus("PDF page ${pageIdx + 1} of $total")
-            }
-        }
-    }
-
-    private fun closePdfResources() {
-        try { pdfRenderer?.close() } catch (_: Exception) {}
-        try { pdfFileDescriptor?.close() } catch (_: Exception) {}
-        pdfRenderer = null
-        pdfFileDescriptor = null
-    }
-
-    // ==================== OFFLINE ARABIC RECOGNITION ====================
-
-    private fun initArabicRecognizer() {
-        val identifier = try {
-            DigitalInkRecognitionModelIdentifier.fromLanguageTag("ar")
-        } catch (_: Exception) {
-            null
-        } ?: return
-        val model = DigitalInkRecognitionModel.builder(identifier).build()
-        arabicModel = model
-        val options = DigitalInkRecognizerOptions.builder(model).build()
-        arabicRecognizer = DigitalInkRecognition.getClient(options)
-    }
-
-    private fun recognizeArabic() {
-        bottomPanel.visibility = View.VISIBLE
-        val ink = inkCanvas.exportInk()
-        if (ink == null) {
-            Toast.makeText(this, "Write something with a pen first ✒️", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val model = arabicModel ?: return
-        val recognizer = arabicRecognizer ?: return
-
-        setStatus("Checking offline Arabic model...")
-        remoteModelManager.isModelDownloaded(model)
-            .addOnSuccessListener { isDownloaded ->
-                if (isDownloaded) {
-                    runRecognition(recognizer, ink)
-                } else {
-                    setStatus("Downloading Arabic model (~20 MB, one-time)...")
-                    remoteModelManager.download(model, DownloadConditions.Builder().build())
-                        .addOnSuccessListener {
-                            setStatus("Arabic model ready (offline) ✨")
-                            runRecognition(recognizer, ink)
-                        }
-                        .addOnFailureListener { e ->
-                            setStatus("Model download failed: ${e.localizedMessage}")
-                        }
-                }
-            }
-            .addOnFailureListener { e ->
-                setStatus("Model check failed: ${e.localizedMessage}")
-            }
-    }
-
-    private fun runRecognition(
-        recognizer: DigitalInkRecognizer,
-        ink: com.google.mlkit.vision.digitalink.recognition.Ink
-    ) {
-        setStatus("Recognizing Arabic...")
-        recognizer.recognize(ink)
-            .addOnSuccessListener { result ->
-                val text = result.candidates.firstOrNull()?.text.orEmpty()
-                if (text.isNotEmpty()) {
-                    val existing = outputEditText.text.toString()
-                    val combined = if (existing.isBlank()) text else "$existing $text"
-                    outputEditText.setText(combined)
-                    outputEditText.setSelection(combined.length)
-                    setStatus("Converted! Tap 📌 Place to put it on the page ✨")
-                } else {
-                    setStatus("No text recognized — try slightly larger strokes")
-                }
-            }
-            .addOnFailureListener { e ->
-                setStatus("Recognition failed: ${e.localizedMessage}")
-            }
-    }
-
-    private fun copyRecognizedText() {
-        val text = outputEditText.text.toString()
-        if (text.isBlank()) return
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("Arabic Note", text))
-        Toast.makeText(this, "Copied 📋", Toast.LENGTH_SHORT).show()
-    }
-
     private fun setStatus(msg: String) {
         statusText.text = msg
     }
@@ -1323,10 +1377,9 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         arabicRecognizer?.close()
+        clearPdfBitmapCache()
+        inkCanvas.releaseBitmaps()
         workerExecutor.execute { closePdfResources() }
         workerExecutor.shutdown()
-        pdfImageView.setImageDrawable(null)
-        currentPdfBitmap?.recycle()
-        currentPdfBitmap = null
     }
 }
