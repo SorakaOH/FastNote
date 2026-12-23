@@ -231,11 +231,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        InkCanvasView.initCustomFonts(this)
         setupUi()
         inkCanvas.setHighlighterAlpha(118)
         initArabicRecognizer()
         refreshToolbarVisuals()
-        showWhisper("✨ Welcome! Tap PDF for Save As, Folder Picker & Telegram")
+        val msg = if (InkCanvasView.isFarahLoaded()) {
+            "✨ Farah Arabic font ready! Tap PDF for Save As, Folder Picker & Telegram"
+        } else {
+            "⚠️ Put farah.ttf in app/src/main/assets/fonts/farah.ttf"
+        }
+        showWhisper(msg)
     }
 
     override fun onPause() {
@@ -585,7 +591,7 @@ class MainActivity : AppCompatActivity() {
                 styleChip(zoomBadge, zoom > 1.03f)
             }
             onStickerSelected = { _, s ->
-                textFontIndex = s.fontIndex
+                textFontIndex = s.fontIndex.coerceIn(0, InkCanvasView.fontStyles.lastIndex)
                 textSizeSp = s.sizeSp
                 textBold = s.bold
                 textItalic = s.italic
@@ -1103,10 +1109,16 @@ class MainActivity : AppCompatActivity() {
             applyTextStyleLive()
             showPopover(Popover.ARABIC)
         }.apply { paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG })
-        r2.addView(makeChip("Font: ${InkCanvasView.fontStyles[textFontIndex].label}") {
+        val currentFontLabel = InkCanvasView.fontStyles.getOrElse(textFontIndex) {
+            InkCanvasView.fontStyles.first()
+        }.label
+        r2.addView(makeChip("Font: $currentFontLabel") {
             textFontIndex = (textFontIndex + 1) % InkCanvasView.fontStyles.size
             applyTextStyleLive()
             showPopover(Popover.ARABIC)
+            if (InkCanvasView.isCustomFont(textFontIndex) && !InkCanvasView.isFarahLoaded()) {
+                showWhisper("Put farah.ttf in app/src/main/assets/fonts/farah.ttf")
+            }
         })
         r2.addView(makeChip("Align: ${alignLabels[textAlign]}") {
             textAlign = (textAlign + 1) % alignLabels.size
@@ -1246,7 +1258,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun syncOutputEditTextStyle() {
         val currentCol = penPalette[textColorIndex]
+        val customLoaded = InkCanvasView.isCustomFont(textFontIndex) && InkCanvasView.isFarahLoaded()
         outputEditText.typeface = InkCanvasView.resolveTypeface(textFontIndex, textBold, textItalic)
+        outputEditText.paint.isFakeBoldText = customLoaded && textBold
+        outputEditText.paint.textSkewX = if (customLoaded && textItalic) -0.22f else 0f
         outputEditText.setTextColor(currentCol)
         outputEditText.textSize = textSizeSp.coerceAtMost(28f)
         outputEditText.paintFlags = if (textUnderline) {
@@ -1259,6 +1274,7 @@ class MainActivity : AppCompatActivity() {
             2 -> Gravity.LEFT or Gravity.TOP
             else -> Gravity.RIGHT or Gravity.TOP
         }
+        outputEditText.invalidate()
     }
 
     private fun applyTextStyleLive() {
