@@ -1385,7 +1385,7 @@ class MainActivity : AppCompatActivity() {
         val searchInput = EditText(this).apply {
             hint = "Search notes & PDFs…"
             setText(query)
-            singleLine = true
+            setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             textSize = 13f
         }
@@ -2315,4 +2315,111 @@ class ToolIconView(context: Context, private val kind: IconKind) : View(context)
             IconKind.ERASER -> {
                 fillPaint.color = Color.parseColor("#F48FB1")
                 canvas.drawRoundRect(RectF(cx - w * 0.20f, cy - h * 0.14f, cx + w * 0.20f, cy + h * 0.14f), 10f, 10f, fillPaint)
-                canvas.drawRoundRect(RectF(cx - w * 0.20f, cy - h * 0.14f, cx + w * 0.20f, cy + h * 0.14f), 10f, 10f
+                canvas.drawRoundRect(RectF(cx - w * 0.20f, cy - h * 0.14f, cx + w * 0.20f, cy + h * 0.14f), 10f, 10f, strokePaint)
+            }
+            IconKind.SHAPE -> {
+                canvas.drawCircle(cx - w * 0.08f, cy - h * 0.06f, w * 0.13f, strokePaint)
+                canvas.drawRect(RectF(cx - w * 0.02f, cy - h * 0.02f, cx + w * 0.20f, cy + h * 0.20f), strokePaint)
+            }
+            IconKind.STAMP -> {
+                textPaint.color = Color.parseColor("#E91E63")
+                textPaint.textSize = w * 0.46f
+                val ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+                canvas.drawText("★", cx, ty, textPaint)
+            }
+            IconKind.TAPE -> {
+                fillPaint.color = accentColor
+                canvas.drawRoundRect(RectF(cx - w * 0.26f, cy - h * 0.12f, cx + w * 0.26f, cy + h * 0.12f), 6f, 6f, fillPaint)
+                strokePaint.strokeWidth = 2.5f
+                canvas.drawRoundRect(RectF(cx - w * 0.26f, cy - h * 0.12f, cx + w * 0.26f, cy + h * 0.12f), 6f, 6f, strokePaint)
+            }
+            IconKind.TEXT -> {
+                textPaint.color = fg
+                textPaint.textSize = w * 0.42f
+                textPaint.isFakeBoldText = true
+                val ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+                canvas.drawText("T", cx, ty, textPaint)
+                textPaint.isFakeBoldText = false
+            }
+            IconKind.SLIDE -> {
+                textPaint.color = fg
+                textPaint.textSize = w * 0.40f
+                val ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+                canvas.drawText("⇅", cx, ty, textPaint)
+            }
+            IconKind.ARABIC -> {
+                textPaint.color = Color.parseColor("#D81B60")
+                textPaint.textSize = w * 0.36f
+                textPaint.isFakeBoldText = true
+                val ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+                canvas.drawText("ع", cx, ty, textPaint)
+                textPaint.isFakeBoldText = false
+            }
+            IconKind.PDF -> {
+                textPaint.color = Color.parseColor("#229ED9")
+                textPaint.textSize = w * 0.25f
+                textPaint.isFakeBoldText = true
+                val ty = cy - (textPaint.descent() + textPaint.ascent()) * 0.5f
+                canvas.drawText("PDF", cx, ty, textPaint)
+                textPaint.isFakeBoldText = false
+            }
+        }
+    }
+}
+
+// ==================== RIGHT-EDGE PAGE SLIDE RAIL ====================
+
+class PageSlideRailView(context: Context) : View(context) {
+
+    var onScrubToPage: ((Int) -> Unit)? = null
+
+    private var currentPage = 0
+    private var totalPages = 1
+    private var darkMode = false
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E91E63")
+    }
+
+    fun setPageInfo(pageIdx: Int, total: Int) {
+        currentPage = pageIdx
+        totalPages = max(1, total)
+        invalidate()
+    }
+
+    fun setDarkMode(dark: Boolean) {
+        darkMode = dark
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (totalPages <= 1) return
+        val cx = width * 0.5f
+        trackPaint.color = if (darkMode) Color.argb(90, 200, 180, 200) else Color.argb(80, 233, 30, 99)
+        canvas.drawRoundRect(RectF(cx - 4f, 16f, cx + 4f, height - 16f), 4f, 4f, trackPaint)
+
+        val usable = max(1f, height - 60f)
+        val frac = currentPage.toFloat() / max(1, totalPages - 1).toFloat()
+        val ty = 30f + frac * usable
+        canvas.drawRoundRect(RectF(cx - 9f, ty - 18f, cx + 9f, ty + 18f), 9f, 9f, thumbPaint)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (totalPages <= 1) return false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val usable = max(1f, height - 60f)
+                val frac = ((event.y - 30f) / usable).coerceIn(0f, 1f)
+                val target = (frac * (totalPages - 1)).roundToInt().coerceIn(0, totalPages - 1)
+                if (target != currentPage) {
+                    currentPage = target
+                    onScrubToPage?.invoke(target)
+                    invalidate()
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+}
