@@ -1,6 +1,5 @@
 package com.fastnote.pad
 
-import androidx.core.content.res.ResourcesCompat
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -26,6 +25,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.OverScroller
+import androidx.core.content.res.ResourcesCompat
 import com.google.mlkit.vision.digitalink.recognition.Ink
 import org.json.JSONArray
 import org.json.JSONObject
@@ -69,7 +69,11 @@ class InkCanvasView(context: Context) : View(context) {
         SILK("Silk", 4, 4.0f)
     }
 
-    data class FontStyleSpec(val label: String, val family: String)
+    data class FontStyleSpec(
+        val label: String,
+        val family: String,
+        val isCustom: Boolean = false
+    )
 
     data class StrokePoint(val x: Float, val y: Float, val t: Long)
 
@@ -329,6 +333,10 @@ class InkCanvasView(context: Context) : View(context) {
     private val dashEffectCache = mutableMapOf<Int, DashPathEffect>()
 
     private fun nextId(): Long = idCounter++
+
+    init {
+        initCustomFonts(context)
+    }
 
     // ==================== PUBLIC SETTINGS ====================
 
@@ -2141,7 +2149,13 @@ class InkCanvasView(context: Context) : View(context) {
 
     companion object {
 
+        @Volatile
+        private var farahTypeface: Typeface? = null
+        @Volatile
+        private var customFontsInitialized = false
+
         val fontStyles = listOf(
+            FontStyleSpec("Farah (فرح)", "sans-serif", isCustom = true),
             FontStyleSpec("Normal", "sans-serif"),
             FontStyleSpec("Casual", "casual"),
             FontStyleSpec("Serif", "serif"),
@@ -2150,8 +2164,49 @@ class InkCanvasView(context: Context) : View(context) {
             FontStyleSpec("Mono", "monospace")
         )
 
+        fun initCustomFonts(context: Context) {
+            if (customFontsInitialized && farahTypeface != null) return
+            val appCtx = context.applicationContext
+
+            val assetCandidates = listOf(
+                "fonts/farah.ttf",
+                "fonts/Farah.ttf",
+                "farah.ttf",
+                "Farah.ttf"
+            )
+            for (path in assetCandidates) {
+                try {
+                    val tf = Typeface.createFromAsset(appCtx.assets, path)
+                    if (tf != null) {
+                        farahTypeface = tf
+                        customFontsInitialized = true
+                        return
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            try {
+                val resId = appCtx.resources.getIdentifier("farah", "font", appCtx.packageName)
+                if (resId != 0) {
+                    farahTypeface = ResourcesCompat.getFont(appCtx, resId)
+                }
+            } catch (_: Exception) {
+            }
+            customFontsInitialized = true
+        }
+
+        fun isFarahLoaded(): Boolean = farahTypeface != null
+
+        fun isCustomFont(fontIndex: Int): Boolean =
+            fontStyles.getOrNull(fontIndex)?.isCustom == true
+
         fun resolveTypeface(fontIndex: Int, bold: Boolean, italic: Boolean): Typeface {
-            val family = fontStyles.getOrNull(fontIndex)?.family ?: "sans-serif"
+            val spec = fontStyles.getOrNull(fontIndex)
+            if (spec?.isCustom == true && farahTypeface != null) {
+                return farahTypeface!!
+            }
+            val family = spec?.family ?: "sans-serif"
             val style = when {
                 bold && italic -> Typeface.BOLD_ITALIC
                 bold -> Typeface.BOLD
@@ -2165,18 +2220,23 @@ class InkCanvasView(context: Context) : View(context) {
             text.any { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' || it in '\u08A0'..'\u08FF' }
 
         fun buildTextLayout(s: TextSticker, pageW: Int, dm: DisplayMetrics): StaticLayout {
+            val customLoaded = isCustomFont(s.fontIndex) && farahTypeface != null
             val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = s.color
                 textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, s.sizeSp, dm)
                 typeface = resolveTypeface(s.fontIndex, s.bold, s.italic)
                 isUnderlineText = s.underline
+                if (customLoaded) {
+                    isFakeBoldText = s.bold
+                    textSkewX = if (s.italic) -0.22f else 0f
+                }
             }
             val maxW = (pageW - 36).coerceAtLeast(160)
             var longest = 0f
             for (line in s.text.split("\n")) {
                 longest = max(longest, tp.measureText(line))
             }
-            val layoutW = (longest + 22f).toInt().coerceIn(70, maxW)
+            val layoutW = (longest + 32f).toInt().coerceIn(70, maxW)
 
             val isRtl = containsArabic(s.text)
             val align = when (s.align) {
@@ -2188,7 +2248,7 @@ class InkCanvasView(context: Context) : View(context) {
             return StaticLayout.Builder.obtain(s.text, 0, s.text.length, tp, layoutW)
                 .setAlignment(align)
                 .setTextDirection(dir)
-                .setIncludePad(false)
+                .setIncludePad(true)
                 .build()
         }
 
