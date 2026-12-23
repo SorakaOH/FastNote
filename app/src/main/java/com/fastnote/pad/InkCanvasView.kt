@@ -11,6 +11,8 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
@@ -18,7 +20,10 @@ import android.text.TextPaint
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
+import android.widget.OverScroller
 import com.google.mlkit.vision.digitalink.recognition.Ink
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,7 +38,7 @@ import kotlin.math.sqrt
 class InkCanvasView(context: Context) : View(context) {
 
     enum class ToolMode {
-        PEN, FOUNTAIN, GLOW, DASHED, HIGHLIGHTER, ERASER, STAMP, TEXT
+        PEN, FOUNTAIN, GLOW, DASHED, HIGHLIGHTER, ERASER, STAMP, TEXT, SCROLL
     }
 
     enum class PaperStyle(val label: String) {
@@ -56,6 +61,7 @@ class InkCanvasView(context: Context) : View(context) {
     data class StrokePoint(val x: Float, val y: Float, val t: Long)
 
     data class StrokeRecord(
+        val id: Long,
         val mode: ToolMode,
         val color: Int,
         val width: Float,
@@ -64,7 +70,8 @@ class InkCanvasView(context: Context) : View(context) {
     )
 
     data class TextSticker(
-        val text: String,
+        val id: Long,
+        var text: String,
         var x: Float,
         var y: Float,
         var fontIndex: Int,
@@ -72,69 +79,154 @@ class InkCanvasView(context: Context) : View(context) {
         var color: Int,
         var bold: Boolean,
         var italic: Boolean,
-        var align: Int // 0 = Right/Start, 1 = Center, 2 = Left/End
+        var underline: Boolean,
+        var align: Int // 0 = Right, 1 = Center, 2 = Left
     )
 
-    var onStickerSelected: ((TextSticker) -> Unit)? = null
+    data class InkBatch(
+        val pageIndex: Int,
+        val strokeIds: Set<Long>,
+        val ink: Ink,
+        val bounds: RectF
+    )
+
+    private sealed class HistoryAction {
+        data class StrokeAdded(val page: Int, val stroke: StrokeRecord) : HistoryAction()
+        data class StickerAdded(val page: Int, val sticker: TextSticker) : HistoryAction()
+        data class ConvertedToText(
+            val page: Int,
+            val removedStrokes: List<StrokeRecord>,
+            val addedSticker: TextSticker
+        ) : HistoryAction()
+    }
+
+    // Callbacks
+    var onAutoInkReady: ((InkBatch) -> Unit)? = null
+    var onStickerSelected: ((pageIndex: Int, sticker: TextSticker) -> Unit)? = null
+    var onVisiblePageChanged: ((visiblePage: Int, totalPages: Int) -> Unit)? = null
+    var pdfBitmapProvider: ((pageIndex: Int) -> Bitmap?)? = null
+    var onRequestPdfPage: ((pageIndex: Int) -> Unit)? = null
 
     private var currentMode: ToolMode = ToolMode.PEN
     private var currentColor: Int = Color.parseColor("#3D1E32")
-    private var currentBaseWidth: Float = 6.0f
+    private var currentBaseWidth: Float = 5.5f
     private var currentStamp: String = "★"
     private var shapeSnapEnabled: Boolean = false
+    private var autoArabicEnabled: Boolean = true
     private var neatLevel: NeatLevel = NeatLevel.NEAT
     private var paperStyle: PaperStyle = PaperStyle.PINK_LINED
-    private var showPaperBackground: Boolean = true
+    private var isPdfMode: Boolean = false
 
-    // Cached bitmaps for ultra-fast drawing on low-end tablets
-    private var paperBitmap: Bitmap? = null
-    private var cacheBitmap: Bitmap? = null
-    private var cacheCanvas: Canvas? = null
+    // Vertical pages geometry
+    private val density = resources.displayMetrics.density
+    private val sideMargin = 10f * density
+    private val topMargin = 12f * density
+    private val pageGap = 20f * density
+    private var pageAspectRatio = 1.32f
+    private var pageWidthPx = 720
+    private var pageHeightPx = 950
+    private var pageCount = 1
 
-    private val strokes = mutableListOf<StrokeRecord>()
-    private val redoStack = mutableListOf<StrokeRecord>()
-    private val textStickers = mutableListOf<TextSticker>()
+    // Vertical scroll + fling physics
+    private var scrollYPos = 0f
+    private var lastReportedVisiblePage = 0
+    private val overScroller = OverScroller(context)
+    private var velocityTracker: VelocityTracker? = null
+    private val minFlingVelocity = ViewConfiguration.get(context).scaledMinimumFlingVelocity
+    private val maxFlingVelocity = ViewConfiguration.get(context).scaledMaximumFlingVelocity
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var isScrollingGesture = false
+    private var scrollTouchDownX = 0f
+    private var scrollTouchDownY = 0f
+    private var lastScrollTouchY = 0f
+    private var scrollMoved = false
 
-    private var selectedStickerIndex: Int = -1
-    private var dragStickerIndex: Int = -1
+    // Multi-page data & undo history
+    private var idCounter = 1L
+    private val pageStrokes = mutableMapOf<Int, MutableList<StrokeRecord>>()
+    private val pageTexts = mutableMapOf<Int, MutableList<TextSticker>>()
+    private val undoStack = mutableListOf<HistoryAction>()
+    private val redoStack = mutableListOf<HistoryAction>()
+
+    // Selected / dragged sticker
+    private var selectedStickerPage = -1
+    private var selectedStickerId = -1L
+    private var dragStickerPage = -1
+    private var dragStickerId = -1L
     private var dragOffsetX = 0f
     private var dragOffsetY = 0f
 
-    // Pre-allocated objects (zero allocations inside onDraw / onTouchEvent)
+    // Compact LRU bitmap caches (prevents lag & OOM on budget tablets)
+    private var paperTileBitmap: Bitmap? = null
+    private val pageInkCache = LinkedHashMap<Int, Bitmap>(4, 0.75f, true)
+
+    // Auto-Arabic pause timer
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingAutoPage = -1
+    private val pendingAutoStrokeIds = linkedSetOf<Long>()
+    private val autoConvertDelayMs = 1200L
+    private val autoConvertRunnable = Runnable { flushPendingAutoInk() }
+
+    // Pre-allocated drawing objects
+    private var activeStrokePage = -1
     private val activePoints = mutableListOf<StrokePoint>()
     private val activePath = Path()
-    private var lastX = 0f
-    private var lastY = 0f
-    private var fountainLastW = 6f
+    private var lastLocalX = 0f
+    private var lastLocalY = 0f
+    private var fountainLastW = 5.5f
     private var fountainLastX = 0f
     private var fountainLastY = 0f
 
+    private val deskBgColor = Color.parseColor("#FCE4EC")
     private val fastBitmapPaint = Paint().apply {
         isFilterBitmap = false
         isDither = false
     }
-
+    private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F3C1D4")
+        style = Paint.Style.FILL
+    }
+    private val pageWhitePaint = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val pageBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 255, 226, 238)
+        style = Paint.Style.FILL
+    }
+    private val pageBadgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#880E4F")
+        textSize = 11f * density
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+    }
+    private val loadingTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#AD6B87")
+        textSize = 14f * density
+        textAlign = Paint.Align.CENTER
+    }
+    private val scrollbarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(175, 233, 30, 99)
+        style = Paint.Style.FILL
+    }
     private val liveStrokePaint = Paint().apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
         isAntiAlias = true
     }
-
     private val liveGlowPaint = Paint().apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
         isAntiAlias = true
     }
-
     private val liveFountainPaint = Paint().apply {
         style = Paint.Style.STROKE
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
         isAntiAlias = true
     }
-
     private val eraseLivePaint = Paint().apply {
         color = Color.TRANSPARENT
         style = Paint.Style.STROKE
@@ -143,26 +235,23 @@ class InkCanvasView(context: Context) : View(context) {
         isAntiAlias = true
         xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
     }
-
-    private val stampLivePaint = Paint().apply {
-        textAlign = Paint.Align.CENTER
-        isAntiAlias = true
-    }
-
     private val selectionBorderPaint = Paint().apply {
         color = Color.parseColor("#E91E63")
         style = Paint.Style.STROKE
-        strokeWidth = 3f
+        strokeWidth = 2.5f * density
         isAntiAlias = true
         pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
-
     private val dashEffectCache = mutableMapOf<Int, DashPathEffect>()
+
+    private fun nextId(): Long = idCounter++
+
+    // ==================== PUBLIC SETTINGS ====================
 
     fun setMode(mode: ToolMode) {
         currentMode = mode
         if (mode != ToolMode.TEXT) {
-            dragStickerIndex = -1
+            dragStickerId = -1L
         }
         invalidate()
     }
@@ -185,6 +274,13 @@ class InkCanvasView(context: Context) : View(context) {
         shapeSnapEnabled = enabled
     }
 
+    fun setAutoArabic(enabled: Boolean) {
+        autoArabicEnabled = enabled
+        if (!enabled) cancelPendingAutoInk()
+    }
+
+    fun isAutoArabic(): Boolean = autoArabicEnabled
+
     fun setNeatLevel(level: NeatLevel) {
         neatLevel = level
     }
@@ -193,413 +289,938 @@ class InkCanvasView(context: Context) : View(context) {
 
     fun setPaperStyle(style: PaperStyle) {
         paperStyle = style
-        rebuildPaperBitmap()
+        rebuildPaperTile()
         invalidate()
     }
 
     fun getPaperStyle(): PaperStyle = paperStyle
 
-    fun setShowPaperBackground(show: Boolean) {
-        showPaperBackground = show
-        if (show) {
-            rebuildPaperBitmap()
-        } else {
-            paperBitmap?.recycle()
-            paperBitmap = null
-        }
+    fun getPageCount(): Int = pageCount
+
+    fun getPageWidthPx(): Int = pageWidthPx
+
+    fun getPageHeightPx(): Int = pageHeightPx
+
+    fun getCurrentVisiblePage(): Int {
+        val centerDocY = scrollYPos + height * 0.45f
+        val stride = pageStride()
+        if (stride <= 0f) return 0
+        return ((centerDocY - topMargin) / stride).toInt().coerceIn(0, pageCount - 1)
+    }
+
+    fun setDocumentPages(count: Int, pdfMode: Boolean, aspectRatio: Float = 1.32f) {
+        cancelPendingAutoInk()
+        isPdfMode = pdfMode
+        pageCount = count.coerceAtLeast(1)
+        pageAspectRatio = aspectRatio.coerceIn(0.75f, 1.85f)
+        pageStrokes.clear()
+        pageTexts.clear()
+        undoStack.clear()
+        redoStack.clear()
+        selectedStickerPage = -1
+        selectedStickerId = -1L
+        scrollYPos = 0f
+        overScroller.forceFinished(true)
+        clearInkCache()
+        recalcPageGeometry()
+        notifyVisiblePageIfNeeded(force = true)
         invalidate()
     }
 
-    // ==================== INK RESTYLING & BEAUTIFY ====================
-
-    fun neatifyAllStrokes(): Int {
-        var count = 0
-        for (i in strokes.indices) {
-            val s = strokes[i]
-            if (isBeautifyEligible(s.mode) && s.points.size >= 4) {
-                strokes[i] = s.copy(points = smoothStrokePoints(s.points, 2))
-                count++
-            }
-        }
-        if (count > 0) {
-            redrawCache()
-            invalidate()
-        }
-        return count
+    fun addBlankPage(): Int {
+        if (isPdfMode) return pageCount
+        pageCount += 1
+        scrollToPage(pageCount - 1)
+        notifyVisiblePageIfNeeded(force = true)
+        invalidate()
+        return pageCount
     }
 
-    fun recolorAllStrokes(color: Int): Int {
-        var count = 0
-        for (i in strokes.indices) {
-            val s = strokes[i]
-            if (s.mode != ToolMode.ERASER) {
-                strokes[i] = s.copy(color = color)
-                count++
-            }
-        }
-        if (count > 0) {
-            redrawCache()
-            invalidate()
-        }
-        return count
+    fun scrollToPage(pageIndex: Int) {
+        val target = pageIndex.coerceIn(0, pageCount - 1)
+        overScroller.forceFinished(true)
+        scrollYPos = (pageTopDoc(target) - topMargin).coerceIn(0f, maxScrollY())
+        notifyVisiblePageIfNeeded(force = true)
+        invalidate()
     }
 
-    fun scaleAllStrokeWidths(factor: Float): Int {
-        var count = 0
-        for (i in strokes.indices) {
-            val s = strokes[i]
-            if (s.mode != ToolMode.ERASER) {
-                val maxW = if (s.mode == ToolMode.STAMP) 110f else 56f
-                val minW = if (s.mode == ToolMode.STAMP) 18f else 2f
-                strokes[i] = s.copy(width = (s.width * factor).coerceIn(minW, maxW))
-                count++
-            }
-        }
-        if (count > 0) {
-            redrawCache()
-            invalidate()
-        }
-        return count
+    // ==================== AUTO-ARABIC & MANUAL INK EXPORT ====================
+
+    fun exportCurrentPageInk(): InkBatch? {
+        val pageIdx = getCurrentVisiblePage()
+        val list = pageStrokes[pageIdx].orEmpty().filter { isBeautifyEligible(it.mode) && it.points.isNotEmpty() }
+        if (list.isEmpty()) return null
+        return buildInkBatch(pageIdx, list)
     }
 
-    // ==================== TEXT STICKERS ====================
+    private fun scheduleAutoConvert(pageIdx: Int, strokeId: Long) {
+        if (!autoArabicEnabled) return
+        if (pendingAutoPage != -1 && pendingAutoPage != pageIdx && pendingAutoStrokeIds.isNotEmpty()) {
+            flushPendingAutoInk()
+        }
+        pendingAutoPage = pageIdx
+        pendingAutoStrokeIds.add(strokeId)
+        mainHandler.removeCallbacks(autoConvertRunnable)
+        mainHandler.postDelayed(autoConvertRunnable, autoConvertDelayMs)
+    }
 
-    fun addTextSticker(
+    private fun cancelPendingAutoInk() {
+        mainHandler.removeCallbacks(autoConvertRunnable)
+        pendingAutoStrokeIds.clear()
+        pendingAutoPage = -1
+    }
+
+    private fun flushPendingAutoInk() {
+        mainHandler.removeCallbacks(autoConvertRunnable)
+        val pageIdx = pendingAutoPage
+        if (pageIdx < 0 || pendingAutoStrokeIds.isEmpty()) {
+            pendingAutoStrokeIds.clear()
+            pendingAutoPage = -1
+            return
+        }
+        val batchIds = pendingAutoStrokeIds.toSet()
+        pendingAutoStrokeIds.clear()
+        pendingAutoPage = -1
+
+        val matched = pageStrokes[pageIdx].orEmpty().filter { it.id in batchIds && it.points.isNotEmpty() }
+        if (matched.isEmpty()) return
+        val batch = buildInkBatch(pageIdx, matched) ?: return
+        onAutoInkReady?.invoke(batch)
+    }
+
+    private fun buildInkBatch(pageIdx: Int, records: List<StrokeRecord>): InkBatch? {
+        val builder = Ink.builder()
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxX = Float.MIN_VALUE
+        var maxY = Float.MIN_VALUE
+        val ids = HashSet<Long>(records.size)
+        var hasPoints = false
+
+        for (rec in records) {
+            if (rec.points.isEmpty()) continue
+            val sb = Ink.Stroke.builder()
+            for (p in rec.points) {
+                sb.addPoint(Ink.Point.create(p.x, p.y, p.t))
+                if (p.x < minX) minX = p.x
+                if (p.x > maxX) maxX = p.x
+                if (p.y < minY) minY = p.y
+                if (p.y > maxY) maxY = p.y
+                hasPoints = true
+            }
+            builder.addStroke(sb.build())
+            ids.add(rec.id)
+        }
+        if (!hasPoints) return null
+        return InkBatch(pageIdx, ids, builder.build(), RectF(minX, minY, maxX, maxY))
+    }
+
+    fun replaceStrokesWithText(
+        pageIndex: Int,
+        strokeIds: Set<Long>,
+        text: String,
+        bounds: RectF,
+        fontIndex: Int,
+        sizeSp: Float,
+        color: Int,
+        bold: Boolean,
+        italic: Boolean,
+        underline: Boolean,
+        align: Int
+    ): TextSticker? {
+        val list = pageStrokes[pageIndex] ?: return null
+        val removed = list.filter { it.id in strokeIds }
+        if (removed.isEmpty()) return null
+        list.removeAll { it.id in strokeIds }
+        invalidatePageInkBitmap(pageIndex)
+
+        val tempSticker = TextSticker(
+            id = nextId(),
+            text = text,
+            x = 20f,
+            y = 20f,
+            fontIndex = fontIndex,
+            sizeSp = sizeSp,
+            color = color,
+            bold = bold,
+            italic = italic,
+            underline = underline,
+            align = align
+        )
+        val layout = buildTextLayout(tempSticker, pageWidthPx, resources.displayMetrics)
+        val isRtl = containsArabic(text)
+        val maxLeft = (pageWidthPx - layout.width - 18f).coerceAtLeast(18f)
+        tempSticker.x = if (isRtl) {
+            (bounds.right - layout.width).coerceIn(18f, maxLeft)
+        } else {
+            bounds.left.coerceIn(18f, maxLeft)
+        }
+        val maxTop = (pageHeightPx - layout.height - 18f).coerceAtLeast(18f)
+        tempSticker.y = bounds.top.coerceIn(18f, maxTop)
+
+        pageTexts.getOrPut(pageIndex) { mutableListOf() }.add(tempSticker)
+        selectedStickerPage = pageIndex
+        selectedStickerId = tempSticker.id
+
+        undoStack.add(HistoryAction.ConvertedToText(pageIndex, removed, tempSticker.copy()))
+        redoStack.clear()
+        invalidate()
+        return tempSticker
+    }
+
+    // ==================== TEXT STICKER CONTROLS ====================
+
+    fun addTextStickerOnVisiblePage(
         text: String,
         fontIndex: Int,
         sizeSp: Float,
         color: Int,
         bold: Boolean,
         italic: Boolean,
+        underline: Boolean,
         align: Int
-    ) {
-        val w = width.coerceAtLeast(360)
-        val h = height.coerceAtLeast(360)
-        val x = (w * 0.11f)
-        val y = (h * 0.20f + (textStickers.size % 5) * 48f).coerceAtMost(h * 0.72f)
-        textStickers.add(
-            TextSticker(text, x, y, fontIndex, sizeSp, color, bold, italic, align)
+    ): TextSticker {
+        val pageIdx = getCurrentVisiblePage()
+        val existingCount = pageTexts[pageIdx]?.size ?: 0
+        val sticker = TextSticker(
+            id = nextId(),
+            text = text,
+            x = 24f,
+            y = 48f,
+            fontIndex = fontIndex,
+            sizeSp = sizeSp,
+            color = color,
+            bold = bold,
+            italic = italic,
+            underline = underline,
+            align = align
         )
-        selectedStickerIndex = textStickers.lastIndex
-        currentMode = ToolMode.TEXT
+        val layout = buildTextLayout(sticker, pageWidthPx, resources.displayMetrics)
+        val maxLeft = (pageWidthPx - layout.width - 20f).coerceAtLeast(20f)
+        sticker.x = when (align) {
+            1 -> ((pageWidthPx - layout.width) / 2f).coerceIn(20f, maxLeft)
+            2 -> 24f
+            else -> if (containsArabic(text)) maxLeft else 24f
+        }
+        val visibleTopLocal = (scrollYPos - pageTopDoc(pageIdx) + 70f)
+            .coerceIn(36f, (pageHeightPx - 120f).coerceAtLeast(36f))
+        sticker.y = (visibleTopLocal + (existingCount % 4) * 44f)
+            .coerceAtMost((pageHeightPx - layout.height - 20f).coerceAtLeast(24f))
+
+        pageTexts.getOrPut(pageIdx) { mutableListOf() }.add(sticker)
+        selectedStickerPage = pageIdx
+        selectedStickerId = sticker.id
+        undoStack.add(HistoryAction.StickerAdded(pageIdx, sticker.copy()))
+        redoStack.clear()
         invalidate()
+        return sticker
     }
 
-    fun updateSelectedSticker(
+    private fun findSelectedOrLatestSticker(): Pair<Int, TextSticker>? {
+        if (selectedStickerPage >= 0 && selectedStickerId >= 0L) {
+            val found = pageTexts[selectedStickerPage]?.firstOrNull { it.id == selectedStickerId }
+            if (found != null) return selectedStickerPage to found
+        }
+        val visPage = getCurrentVisiblePage()
+        val lastOnVis = pageTexts[visPage]?.lastOrNull()
+        if (lastOnVis != null) {
+            selectedStickerPage = visPage
+            selectedStickerId = lastOnVis.id
+            return visPage to lastOnVis
+        }
+        return null
+    }
+
+    fun updateSelectedStickerStyle(
         fontIndex: Int,
         sizeSp: Float,
         color: Int,
         bold: Boolean,
         italic: Boolean,
+        underline: Boolean,
         align: Int
     ): Boolean {
-        val idx = if (selectedStickerIndex in textStickers.indices) {
-            selectedStickerIndex
-        } else {
-            textStickers.lastIndex
-        }
-        if (idx !in textStickers.indices) return false
-        val s = textStickers[idx]
+        val pair = findSelectedOrLatestSticker() ?: return false
+        val s = pair.second
+        val alignChanged = (s.align != align)
         s.fontIndex = fontIndex
         s.sizeSp = sizeSp
         s.color = color
         s.bold = bold
         s.italic = italic
+        s.underline = underline
         s.align = align
-        selectedStickerIndex = idx
-        invalidate()
-        return true
-    }
 
-    fun deleteSelectedOrLastSticker(): Boolean {
-        if (textStickers.isEmpty()) return false
-        val idx = if (selectedStickerIndex in textStickers.indices) {
-            selectedStickerIndex
+        val layout = buildTextLayout(s, pageWidthPx, resources.displayMetrics)
+        val maxLeft = (pageWidthPx - layout.width - 18f).coerceAtLeast(18f)
+        if (alignChanged) {
+            s.x = when (align) {
+                1 -> ((pageWidthPx - layout.width) / 2f).coerceIn(18f, maxLeft)
+                2 -> 24f
+                else -> maxLeft
+            }
         } else {
-            textStickers.lastIndex
+            s.x = s.x.coerceIn(14f, maxLeft)
         }
-        textStickers.removeAt(idx)
-        selectedStickerIndex = textStickers.lastIndex
-        dragStickerIndex = -1
         invalidate()
         return true
     }
 
-    fun getTextStickersSnapshot(): List<TextSticker> =
-        textStickers.map { it.copy() }
-
-    fun loadPageContent(savedStrokes: List<StrokeRecord>, savedTexts: List<TextSticker>) {
-        strokes.clear()
-        strokes.addAll(savedStrokes)
-        textStickers.clear()
-        textStickers.addAll(savedTexts.map { it.copy() })
-        selectedStickerIndex = textStickers.lastIndex
-        dragStickerIndex = -1
-        redoStack.clear()
-        activePoints.clear()
-        activePath.reset()
-        redrawCache()
+    fun updateSelectedStickerText(newText: String): Boolean {
+        val pair = findSelectedOrLatestSticker() ?: return false
+        pair.second.text = newText
         invalidate()
+        return true
     }
 
-    // ==================== UNDO / REDO / CLEAR ====================
+    fun deleteSelectedSticker(): Boolean {
+        val pair = findSelectedOrLatestSticker() ?: return false
+        val list = pageTexts[pair.first] ?: return false
+        val removed = list.removeAll { it.id == pair.second.id }
+        if (removed) {
+            val nextSel = list.lastOrNull()
+            selectedStickerId = nextSel?.id ?: -1L
+            if (nextSel == null) selectedStickerPage = -1
+            invalidate()
+        }
+        return removed
+    }
+
+    // ==================== INK RESTYLING & UNDO / REDO ====================
+
+    fun neatifyCurrentPage(): Int {
+        val p = getCurrentVisiblePage()
+        val list = pageStrokes[p] ?: return 0
+        var count = 0
+        for (i in list.indices) {
+            val s = list[i]
+            if (isBeautifyEligible(s.mode) && s.points.size >= 4) {
+                list[i] = s.copy(points = smoothStrokePoints(s.points, 2))
+                count++
+            }
+        }
+        if (count > 0) {
+            invalidatePageInkBitmap(p)
+            invalidate()
+        }
+        return count
+    }
+
+    fun recolorCurrentPage(color: Int): Int {
+        val p = getCurrentVisiblePage()
+        val list = pageStrokes[p] ?: return 0
+        var count = 0
+        for (i in list.indices) {
+            val s = list[i]
+            if (s.mode != ToolMode.ERASER) {
+                list[i] = s.copy(color = color)
+                count++
+            }
+        }
+        if (count > 0) {
+            invalidatePageInkBitmap(p)
+            invalidate()
+        }
+        return count
+    }
+
+    fun scaleCurrentPageStrokeWidths(factor: Float): Int {
+        val p = getCurrentVisiblePage()
+        val list = pageStrokes[p] ?: return 0
+        var count = 0
+        for (i in list.indices) {
+            val s = list[i]
+            if (s.mode != ToolMode.ERASER) {
+                val maxW = if (s.mode == ToolMode.STAMP) 110f else 56f
+                val minW = if (s.mode == ToolMode.STAMP) 18f else 2f
+                list[i] = s.copy(width = (s.width * factor).coerceIn(minW, maxW))
+                count++
+            }
+        }
+        if (count > 0) {
+            invalidatePageInkBitmap(p)
+            invalidate()
+        }
+        return count
+    }
 
     fun undo(): Boolean {
-        if (strokes.isEmpty()) return false
-        redoStack.add(strokes.removeAt(strokes.lastIndex))
-        redrawCache()
+        if (undoStack.isEmpty()) return false
+        cancelPendingAutoInk()
+        val action = undoStack.removeAt(undoStack.lastIndex)
+        redoStack.add(action)
+        when (action) {
+            is HistoryAction.StrokeAdded -> {
+                pageStrokes[action.page]?.removeAll { it.id == action.stroke.id }
+                invalidatePageInkBitmap(action.page)
+            }
+            is HistoryAction.StickerAdded -> {
+                pageTexts[action.page]?.removeAll { it.id == action.sticker.id }
+                if (selectedStickerId == action.sticker.id) selectedStickerId = -1L
+            }
+            is HistoryAction.ConvertedToText -> {
+                pageTexts[action.page]?.removeAll { it.id == action.addedSticker.id }
+                if (selectedStickerId == action.addedSticker.id) selectedStickerId = -1L
+                pageStrokes.getOrPut(action.page) { mutableListOf() }.addAll(action.removedStrokes)
+                invalidatePageInkBitmap(action.page)
+            }
+        }
         invalidate()
         return true
     }
 
     fun redo(): Boolean {
         if (redoStack.isEmpty()) return false
-        strokes.add(redoStack.removeAt(redoStack.lastIndex))
-        redrawCache()
+        cancelPendingAutoInk()
+        val action = redoStack.removeAt(redoStack.lastIndex)
+        undoStack.add(action)
+        when (action) {
+            is HistoryAction.StrokeAdded -> {
+                pageStrokes.getOrPut(action.page) { mutableListOf() }.add(action.stroke)
+                invalidatePageInkBitmap(action.page)
+            }
+            is HistoryAction.StickerAdded -> {
+                val copy = action.sticker.copy()
+                pageTexts.getOrPut(action.page) { mutableListOf() }.add(copy)
+                selectedStickerPage = action.page
+                selectedStickerId = copy.id
+            }
+            is HistoryAction.ConvertedToText -> {
+                val ids = action.removedStrokes.map { it.id }.toSet()
+                pageStrokes[action.page]?.removeAll { it.id in ids }
+                invalidatePageInkBitmap(action.page)
+                val copy = action.addedSticker.copy()
+                pageTexts.getOrPut(action.page) { mutableListOf() }.add(copy)
+                selectedStickerPage = action.page
+                selectedStickerId = copy.id
+            }
+        }
         invalidate()
         return true
     }
 
-    fun clearAll() {
-        strokes.clear()
-        redoStack.clear()
-        textStickers.clear()
-        selectedStickerIndex = -1
-        dragStickerIndex = -1
-        activePoints.clear()
-        activePath.reset()
-        cacheBitmap?.eraseColor(Color.TRANSPARENT)
+    fun clearCurrentPage() {
+        cancelPendingAutoInk()
+        val p = getCurrentVisiblePage()
+        pageStrokes.remove(p)
+        pageTexts.remove(p)
+        if (selectedStickerPage == p) {
+            selectedStickerPage = -1
+            selectedStickerId = -1L
+        }
+        invalidatePageInkBitmap(p)
         invalidate()
     }
 
-    fun getStrokesSnapshot(): List<StrokeRecord> = strokes.toList()
-
-    fun exportInk(): Ink? {
-        val builder = Ink.builder()
-        var hasStroke = false
-        for (record in strokes) {
-            if (isBeautifyEligible(record.mode) && record.points.isNotEmpty()) {
-                val sb = Ink.Stroke.builder()
-                for (p in record.points) {
-                    sb.addPoint(Ink.Point.create(p.x, p.y, p.t))
-                }
-                builder.addStroke(sb.build())
-                hasStroke = true
-            }
+    fun getAllStrokesSnapshot(): Map<Int, List<StrokeRecord>> {
+        val out = HashMap<Int, List<StrokeRecord>>()
+        for ((k, v) in pageStrokes) {
+            if (v.isNotEmpty()) out[k] = v.toList()
         }
-        return if (hasStroke) builder.build() else null
+        return out
     }
 
-    // ==================== BITMAP LIFECYCLE ====================
+    fun getAllTextsSnapshot(): Map<Int, List<TextSticker>> {
+        val out = HashMap<Int, List<TextSticker>>()
+        for ((k, v) in pageTexts) {
+            if (v.isNotEmpty()) out[k] = v.map { it.copy() }
+        }
+        return out
+    }
+
+    fun loadAllPages(
+        count: Int,
+        strokesMap: Map<Int, List<StrokeRecord>>,
+        textsMap: Map<Int, List<TextSticker>>
+    ) {
+        cancelPendingAutoInk()
+        isPdfMode = false
+        pageCount = count.coerceAtLeast(1)
+        pageAspectRatio = 1.32f
+        pageStrokes.clear()
+        pageTexts.clear()
+        undoStack.clear()
+        redoStack.clear()
+
+        var maxLoadedId = idCounter
+        for ((k, list) in strokesMap) {
+            val mList = mutableListOf<StrokeRecord>()
+            for (s in list) {
+                val fixed = if (s.id > 0L) s else s.copy(id = nextId())
+                if (fixed.id >= maxLoadedId) maxLoadedId = fixed.id + 1
+                mList.add(fixed)
+            }
+            pageStrokes[k] = mList
+        }
+        for ((k, list) in textsMap) {
+            val mList = mutableListOf<TextSticker>()
+            for (t in list) {
+                val fixed = if (t.id > 0L) t.copy() else t.copy(id = nextId())
+                if (fixed.id >= maxLoadedId) maxLoadedId = fixed.id + 1
+                mList.add(fixed)
+            }
+            pageTexts[k] = mList
+        }
+        idCounter = maxLoadedId
+        selectedStickerPage = -1
+        selectedStickerId = -1L
+        scrollYPos = 0f
+        overScroller.forceFinished(true)
+        clearInkCache()
+        recalcPageGeometry()
+        notifyVisiblePageIfNeeded(force = true)
+        invalidate()
+    }
+
+    fun releaseBitmaps() {
+        cancelPendingAutoInk()
+        paperTileBitmap?.recycle()
+        paperTileBitmap = null
+        clearInkCache()
+    }
+
+    // ==================== GEOMETRY & CACHING ====================
+
+    private fun pageStride(): Float = pageHeightPx + pageGap
+
+    private fun pageTopDoc(pageIdx: Int): Float = topMargin + pageIdx * pageStride()
+
+    private fun maxScrollY(): Float {
+        if (height <= 0) return 0f
+        val totalDocH = topMargin + pageCount * pageStride() - pageGap + topMargin * 2f
+        return max(0f, totalDocH - height)
+    }
+
+    private fun recalcPageGeometry() {
+        if (width <= 0) return
+        val newW = (width - sideMargin * 2f).toInt().coerceAtLeast(320)
+        val newH = (newW * pageAspectRatio).toInt().coerceAtLeast(420)
+        if (newW != pageWidthPx || newH != pageHeightPx || (!isPdfMode && paperTileBitmap == null)) {
+            pageWidthPx = newW
+            pageHeightPx = newH
+            clearInkCache()
+            if (!isPdfMode) {
+                rebuildPaperTile()
+            } else {
+                paperTileBitmap?.recycle()
+                paperTileBitmap = null
+            }
+        }
+        scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
+    }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w <= 0 || h <= 0) return
-
-        val oldCache = cacheBitmap
-        cacheBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        cacheCanvas = Canvas(cacheBitmap!!)
-        redrawCache()
-        oldCache?.recycle()
-
-        if (showPaperBackground) {
-            rebuildPaperBitmap()
-        }
+        recalcPageGeometry()
     }
 
-    private fun rebuildPaperBitmap() {
-        val w = width
-        val h = height
-        if (!showPaperBackground || w <= 0 || h <= 0) return
-        val oldPaper = paperBitmap
-        val newPaper = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
-        val cvs = Canvas(newPaper)
-        drawPaperBackground(cvs, w, h, paperStyle)
-        paperBitmap = newPaper
-        oldPaper?.recycle()
+    private fun rebuildPaperTile() {
+        if (isPdfMode || pageWidthPx <= 0 || pageHeightPx <= 0) return
+        val old = paperTileBitmap
+        val bmp = Bitmap.createBitmap(pageWidthPx, pageHeightPx, Bitmap.Config.RGB_565)
+        drawPaperBackground(Canvas(bmp), pageWidthPx, pageHeightPx, paperStyle)
+        paperTileBitmap = bmp
+        old?.recycle()
     }
 
-    private fun redrawCache() {
-        val bmp = cacheBitmap ?: return
-        val cvs = cacheCanvas ?: return
-        bmp.eraseColor(Color.TRANSPARENT)
-        for (record in strokes) {
-            drawStrokeRecord(cvs, record)
+    private fun clearInkCache() {
+        for (bmp in pageInkCache.values) {
+            bmp.recycle()
         }
+        pageInkCache.clear()
     }
 
-    // ==================== FAST DRAWING ====================
+    private fun invalidatePageInkBitmap(pageIdx: Int) {
+        pageInkCache.remove(pageIdx)?.recycle()
+    }
 
-    override fun onDraw(canvas: Canvas) {
-        if (showPaperBackground) {
-            paperBitmap?.let { canvas.drawBitmap(it, 0f, 0f, fastBitmapPaint) }
-        }
-        cacheBitmap?.let { canvas.drawBitmap(it, 0f, 0f, fastBitmapPaint) }
+    private fun getOrBuildPageInkBitmap(pageIdx: Int, createIfEmpty: Boolean): Bitmap? {
+        if (pageWidthPx <= 0 || pageHeightPx <= 0) return null
+        val existing = pageInkCache[pageIdx]
+        if (existing != null && !existing.isRecycled) return existing
 
-        if (textStickers.isNotEmpty()) {
-            val showSel = if (currentMode == ToolMode.TEXT) selectedStickerIndex else -1
-            drawTextStickers(
-                canvas,
-                width,
-                textStickers,
-                resources.displayMetrics,
-                showSel,
-                selectionBorderPaint
-            )
-        }
+        val strokesForPage = pageStrokes[pageIdx]
+        if (!createIfEmpty && strokesForPage.isNullOrEmpty()) return null
 
-        // Only draw active non-incremental strokes here (PEN, GLOW, DASHED, HIGHLIGHTER)
-        if (activePoints.isNotEmpty()) {
-            when (currentMode) {
-                ToolMode.PEN -> {
-                    liveStrokePaint.color = currentColor
-                    liveStrokePaint.strokeWidth = currentBaseWidth
-                    liveStrokePaint.pathEffect = null
-                    canvas.drawPath(activePath, liveStrokePaint)
-                }
-
-                ToolMode.GLOW -> {
-                    liveGlowPaint.color = Color.argb(
-                        75,
-                        Color.red(currentColor),
-                        Color.green(currentColor),
-                        Color.blue(currentColor)
-                    )
-                    liveGlowPaint.strokeWidth = currentBaseWidth * 2.5f
-                    liveGlowPaint.pathEffect = null
-                    canvas.drawPath(activePath, liveGlowPaint)
-
-                    liveStrokePaint.color = currentColor
-                    liveStrokePaint.strokeWidth = currentBaseWidth * 0.9f
-                    liveStrokePaint.pathEffect = null
-                    canvas.drawPath(activePath, liveStrokePaint)
-                }
-
-                ToolMode.DASHED -> {
-                    val key = currentBaseWidth.toInt().coerceAtLeast(1)
-                    val effect = dashEffectCache.getOrPut(key) {
-                        val dash = max(12f, currentBaseWidth * 2.5f)
-                        val gap = max(10f, currentBaseWidth * 2.0f)
-                        DashPathEffect(floatArrayOf(dash, gap), 0f)
-                    }
-                    liveStrokePaint.color = currentColor
-                    liveStrokePaint.strokeWidth = currentBaseWidth
-                    liveStrokePaint.pathEffect = effect
-                    canvas.drawPath(activePath, liveStrokePaint)
-                }
-
-                ToolMode.HIGHLIGHTER -> {
-                    liveStrokePaint.color = Color.argb(
-                        92,
-                        Color.red(currentColor),
-                        Color.green(currentColor),
-                        Color.blue(currentColor)
-                    )
-                    liveStrokePaint.strokeWidth = effectiveWidth(ToolMode.HIGHLIGHTER, currentBaseWidth)
-                    liveStrokePaint.pathEffect = null
-                    canvas.drawPath(activePath, liveStrokePaint)
-                }
-
-                else -> {}
+        val bmp = Bitmap.createBitmap(pageWidthPx, pageHeightPx, Bitmap.Config.ARGB_8888)
+        if (!strokesForPage.isNullOrEmpty()) {
+            val cvs = Canvas(bmp)
+            for (rec in strokesForPage) {
+                drawStrokeRecord(cvs, rec)
             }
         }
+        pageInkCache[pageIdx] = bmp
+        trimInkCache(keepPage = pageIdx)
+        return bmp
     }
 
-    @Suppress("DEPRECATION")
-    private fun invalidateSegment(x1: Float, y1: Float, x2: Float, y2: Float, pad: Float) {
-        val left = (min(x1, x2) - pad).toInt().coerceAtLeast(0)
-        val top = (min(y1, y2) - pad).toInt().coerceAtLeast(0)
-        val right = (max(x1, x2) + pad).toInt().coerceAtMost(width)
-        val bottom = (max(y1, y2) + pad).toInt().coerceAtMost(height)
-        invalidate(left, top, right, bottom)
+    private fun trimInkCache(keepPage: Int) {
+        while (pageInkCache.size > 4) {
+            val it = pageInkCache.entries.iterator()
+            var removedAny = false
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (entry.key != keepPage) {
+                    entry.value.recycle()
+                    it.remove()
+                    removedAny = true
+                    break
+                }
+            }
+            if (!removedAny) break
+        }
+    }
+
+    private fun notifyVisiblePageIfNeeded(force: Boolean = false) {
+        val vis = getCurrentVisiblePage()
+        if (force || vis != lastReportedVisiblePage) {
+            lastReportedVisiblePage = vis
+            onVisiblePageChanged?.invoke(vis, pageCount)
+        }
+    }
+
+    // ==================== DRAWING ====================
+
+    override fun computeScroll() {
+        if (overScroller.computeScrollOffset()) {
+            scrollYPos = overScroller.currY.toFloat().coerceIn(0f, maxScrollY())
+            notifyVisiblePageIfNeeded()
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawColor(deskBgColor)
+        if (pageWidthPx <= 0 || pageHeightPx <= 0) return
+
+        val stride = pageStride()
+        val firstVisible = max(0, ((scrollYPos - topMargin) / stride).toInt())
+        val lastVisible = min(pageCount - 1, ((scrollYPos + height - topMargin) / stride).toInt() + 1)
+
+        val dm = resources.displayMetrics
+        val shadowOffset = 3f * density
+
+        for (pageIdx in firstVisible..lastVisible) {
+            val topScreen = pageTopDoc(pageIdx) - scrollYPos
+            if (topScreen > height || topScreen + pageHeightPx < 0f) continue
+
+            // Soft pastel sheet shadow
+            canvas.drawRoundRect(
+                sideMargin + shadowOffset,
+                topScreen + shadowOffset,
+                sideMargin + pageWidthPx + shadowOffset,
+                topScreen + pageHeightPx + shadowOffset,
+                10f * density,
+                10f * density,
+                pageShadowPaint
+            )
+
+            canvas.save()
+            canvas.translate(sideMargin, topScreen)
+            canvas.clipRect(0f, 0f, pageWidthPx.toFloat(), pageHeightPx.toFloat())
+
+            // 1. Page Background (PDF or Notebook Paper)
+            if (isPdfMode) {
+                canvas.drawRect(0f, 0f, pageWidthPx.toFloat(), pageHeightPx.toFloat(), pageWhitePaint)
+                val pdfBmp = pdfBitmapProvider?.invoke(pageIdx)
+                if (pdfBmp != null && !pdfBmp.isRecycled) {
+                    val scale = min(
+                        pageWidthPx.toFloat() / pdfBmp.width,
+                        pageHeightPx.toFloat() / pdfBmp.height
+                    )
+                    val dw = pdfBmp.width * scale
+                    val dh = pdfBmp.height * scale
+                    val dl = (pageWidthPx - dw) / 2f
+                    val dt = (pageHeightPx - dh) / 2f
+                    canvas.drawBitmap(pdfBmp, null, RectF(dl, dt, dl + dw, dt + dh), fastBitmapPaint)
+                } else {
+                    canvas.drawText(
+                        "Loading page ${pageIdx + 1}...",
+                        pageWidthPx / 2f,
+                        pageHeightPx / 2f,
+                        loadingTextPaint
+                    )
+                    onRequestPdfPage?.invoke(pageIdx)
+                }
+            } else {
+                paperTileBitmap?.let { canvas.drawBitmap(it, 0f, 0f, fastBitmapPaint) }
+                    ?: canvas.drawRect(0f, 0f, pageWidthPx.toFloat(), pageHeightPx.toFloat(), pageWhitePaint)
+            }
+
+            // 2. Cached Ink Layer for this page
+            val inkBmp = getOrBuildPageInkBitmap(pageIdx, createIfEmpty = false)
+            if (inkBmp != null && !inkBmp.isRecycled) {
+                canvas.drawBitmap(inkBmp, 0f, 0f, fastBitmapPaint)
+            }
+
+            // 3. Styled Text Stickers on this page
+            val stickers = pageTexts[pageIdx]
+            if (!stickers.isNullOrEmpty()) {
+                val showSelId = if (pageIdx == selectedStickerPage &&
+                    (currentMode == ToolMode.TEXT || currentMode == ToolMode.SCROLL)
+                ) {
+                    selectedStickerId
+                } else {
+                    -1L
+                }
+                drawTextStickers(canvas, pageWidthPx, stickers, dm, showSelId, selectionBorderPaint)
+            }
+
+            // 4. Live active stroke on this page
+            if (pageIdx == activeStrokePage && activePoints.isNotEmpty()) {
+                drawLiveActivePath(canvas)
+            }
+
+            // 5. Cute page number pill in top-left corner of each sheet
+            val badgeText = "${pageIdx + 1} / $pageCount"
+            val badgeW = 48f * density
+            val badgeH = 18f * density
+            canvas.drawRoundRect(
+                8f * density,
+                8f * density,
+                8f * density + badgeW,
+                8f * density + badgeH,
+                9f * density,
+                9f * density,
+                pageBadgeBgPaint
+            )
+            canvas.drawText(
+                badgeText,
+                8f * density + badgeW / 2f,
+                8f * density + badgeH * 0.72f,
+                pageBadgeTextPaint
+            )
+
+            canvas.restore()
+        }
+
+        // Sleek vertical rose scrollbar thumb on right edge
+        val maxS = maxScrollY()
+        if (maxS > 10f && height > 0) {
+            val totalDoc = maxS + height
+            val thumbH = max(36f * density, height * (height / totalDoc))
+            val thumbTop = (scrollYPos / maxS) * (height - thumbH)
+            val rightX = width - 3f * density
+            canvas.drawRoundRect(
+                rightX - 4f * density,
+                thumbTop,
+                rightX,
+                thumbTop + thumbH,
+                3f * density,
+                3f * density,
+                scrollbarPaint
+            )
+        }
+    }
+
+    private fun drawLiveActivePath(canvas: Canvas) {
+        when (currentMode) {
+            ToolMode.PEN -> {
+                liveStrokePaint.color = currentColor
+                liveStrokePaint.strokeWidth = currentBaseWidth
+                liveStrokePaint.pathEffect = null
+                canvas.drawPath(activePath, liveStrokePaint)
+            }
+
+            ToolMode.GLOW -> {
+                liveGlowPaint.color = Color.argb(
+                    75,
+                    Color.red(currentColor),
+                    Color.green(currentColor),
+                    Color.blue(currentColor)
+                )
+                liveGlowPaint.strokeWidth = currentBaseWidth * 2.5f
+                liveGlowPaint.pathEffect = null
+                canvas.drawPath(activePath, liveGlowPaint)
+
+                liveStrokePaint.color = currentColor
+                liveStrokePaint.strokeWidth = currentBaseWidth * 0.9f
+                liveStrokePaint.pathEffect = null
+                canvas.drawPath(activePath, liveStrokePaint)
+            }
+
+            ToolMode.DASHED -> {
+                val key = currentBaseWidth.toInt().coerceAtLeast(1)
+                val effect = dashEffectCache.getOrPut(key) {
+                    val dash = max(12f, currentBaseWidth * 2.5f)
+                    val gap = max(10f, currentBaseWidth * 2.0f)
+                    DashPathEffect(floatArrayOf(dash, gap), 0f)
+                }
+                liveStrokePaint.color = currentColor
+                liveStrokePaint.strokeWidth = currentBaseWidth
+                liveStrokePaint.pathEffect = effect
+                canvas.drawPath(activePath, liveStrokePaint)
+            }
+
+            ToolMode.HIGHLIGHTER -> {
+                liveStrokePaint.color = Color.argb(
+                    92,
+                    Color.red(currentColor),
+                    Color.green(currentColor),
+                    Color.blue(currentColor)
+                )
+                liveStrokePaint.strokeWidth = effectiveWidth(ToolMode.HIGHLIGHTER, currentBaseWidth)
+                liveStrokePaint.pathEffect = null
+                canvas.drawPath(activePath, liveStrokePaint)
+            }
+
+            else -> {}
+        }
+    }
+
+    // ==================== TOUCH & VERTICAL SCROLLING ====================
+
+    private fun screenToPageLocal(screenX: Float, screenY: Float): Triple<Int, Float, Float> {
+        val docY = screenY + scrollYPos
+        val stride = pageStride().coerceAtLeast(1f)
+        val pIdx = ((docY - topMargin) / stride).toInt().coerceIn(0, pageCount - 1)
+        val localX = (screenX - sideMargin).coerceIn(0f, pageWidthPx.toFloat())
+        val localY = (docY - pageTopDoc(pIdx)).coerceIn(0f, pageHeightPx.toFloat())
+        return Triple(pIdx, localX, localY)
+    }
+
+    private fun averageTouchY(event: MotionEvent, skipIndex: Int = -1): Float {
+        var sum = 0f
+        var count = 0
+        for (i in 0 until event.pointerCount) {
+            if (i == skipIndex) continue
+            sum += event.getY(i)
+            count++
+        }
+        return if (count > 0) sum / count else event.y
+    }
+
+    private fun abortActiveDrawing() {
+        if (activePoints.isNotEmpty() || activeStrokePage >= 0) {
+            val p = activeStrokePage
+            activePoints.clear()
+            activePath.reset()
+            activeStrokePage = -1
+            if (p >= 0 && (currentMode == ToolMode.ERASER || currentMode == ToolMode.FOUNTAIN)) {
+                invalidatePageInkBitmap(p)
+            }
+            invalidate()
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        val x = event.x
-        val y = event.y
-        val t = event.eventTime
+        val action = event.actionMasked
 
-        // Dragging styled Arabic text stickers
-        if (currentMode == ToolMode.TEXT) {
-            return handleTextTouch(event, x, y)
+        // Two-finger vertical slide works in ANY mode!
+        if (action == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
+            abortActiveDrawing()
+            dragStickerId = -1L
+            overScroller.forceFinished(true)
+            isScrollingGesture = true
+            scrollMoved = true
+            lastScrollTouchY = averageTouchY(event)
+            velocityTracker?.recycle()
+            velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+            return true
         }
 
-        // Cute stamps on single tap
+        if (isScrollingGesture || currentMode == ToolMode.SCROLL) {
+            return handleVerticalScrollTouch(event)
+        }
+
+        if (currentMode == ToolMode.TEXT) {
+            return handleTextTouch(event)
+        }
+
+        val (pageIdx, localX, localY) = screenToPageLocal(event.x, event.y)
+        val t = event.eventTime
+
+        // Cute stamps
         if (currentMode == ToolMode.STAMP) {
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (action == MotionEvent.ACTION_DOWN) {
                 parent?.requestDisallowInterceptTouchEvent(true)
                 val size = currentBaseWidth * 7f + 22f
-                val record = StrokeRecord(
+                val rec = StrokeRecord(
+                    id = nextId(),
                     mode = ToolMode.STAMP,
                     color = currentColor,
                     width = size,
-                    points = listOf(StrokePoint(x, y, t)),
+                    points = listOf(StrokePoint(localX, localY, t)),
                     stampText = currentStamp
                 )
-                strokes.add(record)
+                pageStrokes.getOrPut(pageIdx) { mutableListOf() }.add(rec)
+                undoStack.add(HistoryAction.StrokeAdded(pageIdx, rec))
                 redoStack.clear()
-                stampLivePaint.color = currentColor
-                stampLivePaint.textSize = size
-                val offsetY = (stampLivePaint.descent() + stampLivePaint.ascent()) / 2f
-                cacheCanvas?.drawText(currentStamp, x, y - offsetY, stampLivePaint)
-                invalidateSegment(x, y, x, y, size)
+                getOrBuildPageInkBitmap(pageIdx, createIfEmpty = true)?.let { bmp ->
+                    drawStrokeRecord(Canvas(bmp), rec)
+                }
+                invalidate()
             }
             return true
         }
 
-        when (event.actionMasked) {
+        when (action) {
             MotionEvent.ACTION_DOWN -> {
                 parent?.requestDisallowInterceptTouchEvent(true)
+                overScroller.forceFinished(true)
+                // Pause auto-convert while user is still writing next stroke
+                mainHandler.removeCallbacks(autoConvertRunnable)
+
+                activeStrokePage = pageIdx
                 activePoints.clear()
-                activePoints.add(StrokePoint(x, y, t))
-                lastX = x
-                lastY = y
+                activePoints.add(StrokePoint(localX, localY, t))
+                lastLocalX = localX
+                lastLocalY = localY
 
                 when (currentMode) {
                     ToolMode.FOUNTAIN -> {
-                        fountainLastX = x
-                        fountainLastY = y
+                        fountainLastX = localX
+                        fountainLastY = localY
                         fountainLastW = currentBaseWidth
                         liveFountainPaint.color = currentColor
                         liveFountainPaint.strokeWidth = fountainLastW
-                        cacheCanvas?.drawPoint(x, y, liveFountainPaint)
-                        invalidateSegment(x, y, x, y, currentBaseWidth * 2f + 6f)
+                        getOrBuildPageInkBitmap(pageIdx, createIfEmpty = true)?.let { bmp ->
+                            Canvas(bmp).drawPoint(localX, localY, liveFountainPaint)
+                        }
                     }
 
                     ToolMode.ERASER -> {
                         val ew = effectiveWidth(ToolMode.ERASER, currentBaseWidth)
                         eraseLivePaint.strokeWidth = ew
-                        cacheCanvas?.drawPoint(x, y, eraseLivePaint)
-                        invalidateSegment(x, y, x, y, ew + 8f)
+                        getOrBuildPageInkBitmap(pageIdx, createIfEmpty = false)?.let { bmp ->
+                            Canvas(bmp).drawPoint(localX, localY, eraseLivePaint)
+                        }
                     }
 
                     else -> {
                         activePath.reset()
-                        activePath.moveTo(x, y)
-                        activePath.lineTo(x + 0.1f, y)
-                        invalidateSegment(x, y, x, y, effectiveWidth(currentMode, currentBaseWidth) * 2f + 10f)
+                        activePath.moveTo(localX, localY)
+                        activePath.lineTo(localX + 0.1f, localY)
                     }
                 }
+                invalidate()
                 return true
             }
 
             MotionEvent.ACTION_MOVE -> {
-                if (activePoints.isEmpty()) return false
+                if (activePoints.isEmpty() || activeStrokePage < 0) return false
+                val pTop = pageTopDoc(activeStrokePage)
                 val history = event.historySize
                 for (i in 0 until history) {
-                    processMovePoint(
-                        event.getHistoricalX(i),
-                        event.getHistoricalY(i),
-                        event.getHistoricalEventTime(i)
-                    )
+                    val hx = (event.getHistoricalX(i) - sideMargin).coerceIn(0f, pageWidthPx.toFloat())
+                    val hy = (event.getHistoricalY(i) + scrollYPos - pTop).coerceIn(0f, pageHeightPx.toFloat())
+                    processMovePoint(hx, hy, event.getHistoricalEventTime(i))
                 }
-                processMovePoint(x, y, t)
+                val cx = (event.x - sideMargin).coerceIn(0f, pageWidthPx.toFloat())
+                val cy = (event.y + scrollYPos - pTop).coerceIn(0f, pageHeightPx.toFloat())
+                processMovePoint(cx, cy, t)
+                invalidate()
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
-                if (activePoints.isEmpty()) return false
-                activePoints.add(StrokePoint(x, y, t))
+                if (activePoints.isEmpty() || activeStrokePage < 0) return false
+                val pIdx = activeStrokePage
+                val pTop = pageTopDoc(pIdx)
+                val fx = (event.x - sideMargin).coerceIn(0f, pageWidthPx.toFloat())
+                val fy = (event.y + scrollYPos - pTop).coerceIn(0f, pageHeightPx.toFloat())
+                activePoints.add(StrokePoint(fx, fy, t))
 
                 val rawWidth = effectiveWidth(currentMode, currentBaseWidth)
 
@@ -607,80 +1228,230 @@ class InkCanvasView(context: Context) : View(context) {
                     ToolMode.FOUNTAIN -> {
                         liveFountainPaint.color = currentColor
                         liveFountainPaint.strokeWidth = fountainLastW
-                        cacheCanvas?.drawLine(fountainLastX, fountainLastY, x, y, liveFountainPaint)
-
-                        val didSnap = shapeSnapEnabled && activePoints.size >= 6
-                        val finalPts = if (didSnap) {
+                        getOrBuildPageInkBitmap(pIdx, createIfEmpty = true)?.let { bmp ->
+                            Canvas(bmp).drawLine(fountainLastX, fountainLastY, fx, fy, liveFountainPaint)
+                        }
+                        val finalPts = if (shapeSnapEnabled && activePoints.size >= 6) {
                             trySnapShape(activePoints)
                         } else {
                             activePoints.toList()
                         }
-                        strokes.add(StrokeRecord(ToolMode.FOUNTAIN, currentColor, rawWidth, finalPts))
+                        val rec = StrokeRecord(nextId(), ToolMode.FOUNTAIN, currentColor, rawWidth, finalPts)
+                        pageStrokes.getOrPut(pIdx) { mutableListOf() }.add(rec)
+                        undoStack.add(HistoryAction.StrokeAdded(pIdx, rec))
                         redoStack.clear()
-                        if (didSnap && finalPts.size != activePoints.size) {
-                            redrawCache()
-                            invalidate()
-                        } else {
-                            invalidateSegment(fountainLastX, fountainLastY, x, y, fountainLastW * 2f + 8f)
+                        if (shapeSnapEnabled && finalPts.size != activePoints.size) {
+                            invalidatePageInkBitmap(pIdx)
                         }
+                        scheduleAutoConvert(pIdx, rec.id)
                     }
 
                     ToolMode.ERASER -> {
                         eraseLivePaint.strokeWidth = rawWidth
-                        cacheCanvas?.drawLine(lastX, lastY, x, y, eraseLivePaint)
-                        strokes.add(
-                            StrokeRecord(ToolMode.ERASER, Color.TRANSPARENT, rawWidth, activePoints.toList())
+                        getOrBuildPageInkBitmap(pIdx, createIfEmpty = false)?.let { bmp ->
+                            Canvas(bmp).drawLine(lastLocalX, lastLocalY, fx, fy, eraseLivePaint)
+                        }
+                        val rec = StrokeRecord(
+                            nextId(),
+                            ToolMode.ERASER,
+                            Color.TRANSPARENT,
+                            rawWidth,
+                            activePoints.toList()
                         )
+                        pageStrokes.getOrPut(pIdx) { mutableListOf() }.add(rec)
+                        undoStack.add(HistoryAction.StrokeAdded(pIdx, rec))
                         redoStack.clear()
-                        invalidateSegment(lastX, lastY, x, y, rawWidth + 8f)
                     }
 
                     else -> {
-                        // Beautify / smooth handwriting right on pen-up!
                         var finalPts: List<StrokePoint> = if (neatLevel.passes > 0 && activePoints.size >= 4) {
                             smoothStrokePoints(activePoints, neatLevel.passes)
                         } else {
                             activePoints.toList()
                         }
-                        if (shapeSnapEnabled) {
+                        if (shapeSnapEnabled && isBeautifyEligible(currentMode)) {
                             finalPts = trySnapShape(finalPts)
                         }
-                        val record = StrokeRecord(currentMode, currentColor, rawWidth, finalPts)
-                        strokes.add(record)
+                        val rec = StrokeRecord(nextId(), currentMode, currentColor, rawWidth, finalPts)
+                        pageStrokes.getOrPut(pIdx) { mutableListOf() }.add(rec)
+                        undoStack.add(HistoryAction.StrokeAdded(pIdx, rec))
                         redoStack.clear()
-                        cacheCanvas?.let { drawStrokeRecord(it, record) }
-                        activePath.reset()
-                        invalidate()
+                        getOrBuildPageInkBitmap(pIdx, createIfEmpty = true)?.let { bmp ->
+                            drawStrokeRecord(Canvas(bmp), rec)
+                        }
+                        if (isBeautifyEligible(currentMode)) {
+                            scheduleAutoConvert(pIdx, rec.id)
+                        }
                     }
                 }
 
                 activePoints.clear()
+                activePath.reset()
+                activeStrokePage = -1
+                invalidate()
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                activePoints.clear()
-                activePath.reset()
-                if (currentMode == ToolMode.ERASER || currentMode == ToolMode.FOUNTAIN) {
-                    redrawCache()
-                }
-                invalidate()
+                abortActiveDrawing()
                 return true
             }
         }
         return false
     }
 
+    private fun handleVerticalScrollTouch(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                overScroller.forceFinished(true)
+                isScrollingGesture = true
+                scrollMoved = false
+                scrollTouchDownX = event.x
+                scrollTouchDownY = event.y
+                lastScrollTouchY = event.y
+                velocityTracker?.recycle()
+                velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                velocityTracker?.addMovement(event)
+                val avgY = averageTouchY(event)
+                val dy = lastScrollTouchY - avgY
+                if (abs(event.y - scrollTouchDownY) > touchSlop || abs(event.x - scrollTouchDownX) > touchSlop) {
+                    scrollMoved = true
+                }
+                scrollYPos = (scrollYPos + dy).coerceIn(0f, maxScrollY())
+                lastScrollTouchY = avgY
+                notifyVisiblePageIfNeeded()
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upIdx = event.actionIndex
+                lastScrollTouchY = averageTouchY(event, skipIndex = upIdx)
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                velocityTracker?.addMovement(event)
+                if (!scrollMoved && currentMode == ToolMode.SCROLL) {
+                    // Single tap in Slide mode selects a text sticker for quick styling!
+                    val (pIdx, lx, ly) = screenToPageLocal(event.x, event.y)
+                    val hit = findStickerAt(pIdx, lx, ly)
+                    if (hit != null) {
+                        selectedStickerPage = pIdx
+                        selectedStickerId = hit.id
+                        onStickerSelected?.invoke(pIdx, hit)
+                        invalidate()
+                    }
+                } else {
+                    velocityTracker?.computeCurrentVelocity(1000, maxFlingVelocity.toFloat())
+                    val vy = velocityTracker?.yVelocity ?: 0f
+                    if (abs(vy) > minFlingVelocity) {
+                        overScroller.fling(
+                            0,
+                            scrollYPos.toInt(),
+                            0,
+                            -vy.toInt(),
+                            0,
+                            0,
+                            0,
+                            maxScrollY().toInt()
+                        )
+                        postInvalidateOnAnimation()
+                    }
+                }
+                velocityTracker?.recycle()
+                velocityTracker = null
+                isScrollingGesture = false
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                velocityTracker?.recycle()
+                velocityTracker = null
+                isScrollingGesture = false
+                return true
+            }
+        }
+        return true
+    }
+
+    private fun handleTextTouch(event: MotionEvent): Boolean {
+        val (pageIdx, localX, localY) = screenToPageLocal(event.x, event.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val hit = findStickerAt(pageIdx, localX, localY)
+                if (hit != null) {
+                    selectedStickerPage = pageIdx
+                    selectedStickerId = hit.id
+                    dragStickerPage = pageIdx
+                    dragStickerId = hit.id
+                    dragOffsetX = localX - hit.x
+                    dragOffsetY = localY - hit.y
+                    onStickerSelected?.invoke(pageIdx, hit)
+                } else {
+                    dragStickerId = -1L
+                }
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (dragStickerPage >= 0 && dragStickerId >= 0L) {
+                    val s = pageTexts[dragStickerPage]?.firstOrNull { it.id == dragStickerId }
+                    if (s != null) {
+                        val pTop = pageTopDoc(dragStickerPage)
+                        val cx = (event.x - sideMargin)
+                        val cy = (event.y + scrollYPos - pTop)
+                        s.x = (cx - dragOffsetX).coerceIn(8f, (pageWidthPx - 48f).coerceAtLeast(8f))
+                        s.y = (cy - dragOffsetY).coerceIn(8f, (pageHeightPx - 48f).coerceAtLeast(8f))
+                        invalidate()
+                    }
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                dragStickerId = -1L
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun findStickerAt(pageIdx: Int, localX: Float, localY: Float): TextSticker? {
+        val list = pageTexts[pageIdx] ?: return null
+        val dm = resources.displayMetrics
+        for (i in list.indices.reversed()) {
+            val s = list[i]
+            val layout = buildTextLayout(s, pageWidthPx, dm)
+            val pad = 26f
+            val rect = RectF(
+                s.x - pad,
+                s.y - pad,
+                s.x + layout.width + pad,
+                s.y + layout.height + pad
+            )
+            if (rect.contains(localX, localY)) return s
+        }
+        return null
+    }
+
     private fun processMovePoint(x: Float, y: Float, t: Long) {
-        val dist = hypot(x - lastX, y - lastY)
+        val dist = hypot(x - lastLocalX, y - lastLocalY)
         val minDist = if (currentMode == ToolMode.ERASER) 2.5f else neatLevel.minDist
         if (dist < minDist) return
 
-        val prevX = lastX
-        val prevY = lastY
+        val prevX = lastLocalX
+        val prevY = lastLocalY
         activePoints.add(StrokePoint(x, y, t))
-        lastX = x
-        lastY = y
+        lastLocalX = x
+        lastLocalY = y
 
         when (currentMode) {
             ToolMode.FOUNTAIN -> {
@@ -694,83 +1465,24 @@ class InkCanvasView(context: Context) : View(context) {
                 fountainLastW = fountainLastW * 0.65f + targetW * 0.35f
                 liveFountainPaint.color = currentColor
                 liveFountainPaint.strokeWidth = fountainLastW
-                cacheCanvas?.drawLine(fountainLastX, fountainLastY, tx, ty, liveFountainPaint)
-                invalidateSegment(fountainLastX, fountainLastY, tx, ty, fountainLastW * 2f + 8f)
+                getOrBuildPageInkBitmap(activeStrokePage, createIfEmpty = true)?.let { bmp ->
+                    Canvas(bmp).drawLine(fountainLastX, fountainLastY, tx, ty, liveFountainPaint)
+                }
                 fountainLastX = tx
                 fountainLastY = ty
             }
 
             ToolMode.ERASER -> {
-                val ew = effectiveWidth(ToolMode.ERASER, currentBaseWidth)
-                eraseLivePaint.strokeWidth = ew
-                cacheCanvas?.drawLine(prevX, prevY, x, y, eraseLivePaint)
-                invalidateSegment(prevX, prevY, x, y, ew + 8f)
+                eraseLivePaint.strokeWidth = effectiveWidth(ToolMode.ERASER, currentBaseWidth)
+                getOrBuildPageInkBitmap(activeStrokePage, createIfEmpty = false)?.let { bmp ->
+                    Canvas(bmp).drawLine(prevX, prevY, x, y, eraseLivePaint)
+                }
             }
 
             else -> {
                 activePath.quadTo(prevX, prevY, (prevX + x) / 2f, (prevY + y) / 2f)
-                val pad = if (currentMode == ToolMode.GLOW) {
-                    currentBaseWidth * 3f + 12f
-                } else {
-                    effectiveWidth(currentMode, currentBaseWidth) + 12f
-                }
-                invalidateSegment(prevX, prevY, x, y, pad)
             }
         }
-    }
-
-    private fun handleTextTouch(event: MotionEvent, x: Float, y: Float): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                parent?.requestDisallowInterceptTouchEvent(true)
-                val hitIdx = findStickerAt(x, y)
-                if (hitIdx >= 0) {
-                    selectedStickerIndex = hitIdx
-                    dragStickerIndex = hitIdx
-                    val s = textStickers[hitIdx]
-                    dragOffsetX = x - s.x
-                    dragOffsetY = y - s.y
-                    onStickerSelected?.invoke(s)
-                } else {
-                    dragStickerIndex = -1
-                }
-                invalidate()
-                return true
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                if (dragStickerIndex in textStickers.indices) {
-                    val s = textStickers[dragStickerIndex]
-                    s.x = (x - dragOffsetX).coerceIn(-60f, width - 40f)
-                    s.y = (y - dragOffsetY).coerceIn(-20f, height - 40f)
-                    invalidate()
-                }
-                return true
-            }
-
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                dragStickerIndex = -1
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun findStickerAt(x: Float, y: Float): Int {
-        val dm = resources.displayMetrics
-        for (i in textStickers.indices.reversed()) {
-            val s = textStickers[i]
-            val layout = buildTextLayout(s, width, dm)
-            val pad = 28f
-            val rect = RectF(
-                s.x - pad,
-                s.y - pad,
-                s.x + layout.width + pad,
-                s.y + layout.height + pad
-            )
-            if (rect.contains(x, y)) return i
-        }
-        return -1
     }
 
     private fun isBeautifyEligible(mode: ToolMode): Boolean =
@@ -784,8 +1496,6 @@ class InkCanvasView(context: Context) : View(context) {
         ToolMode.ERASER -> base * 5.0f + 16f
         else -> base
     }
-
-    // ==================== HANDWRITING SMOOTHING & SHAPES ====================
 
     private fun smoothStrokePoints(pts: List<StrokePoint>, passes: Int): List<StrokePoint> {
         if (pts.size < 4 || passes <= 0) return pts.toList()
@@ -807,8 +1517,7 @@ class InkCanvasView(context: Context) : View(context) {
                 )
             }
             next.add(current.last())
-            val tmp = ArrayList<StrokePoint>(next)
-            current = tmp
+            current = ArrayList(next)
         }
         return current
     }
@@ -819,7 +1528,6 @@ class InkCanvasView(context: Context) : View(context) {
         val last = pts.last()
         val t0 = first.t
 
-        // Straight Line
         val dx = last.x - first.x
         val dy = last.y - first.y
         val segLen = hypot(dx, dy)
@@ -829,12 +1537,9 @@ class InkCanvasView(context: Context) : View(context) {
                 val perp = abs(dy * p.x - dx * p.y + last.x * first.y - last.y * first.x) / segLen
                 if (perp > maxPerp) maxPerp = perp
             }
-            if (maxPerp / segLen < 0.11f) {
-                return listOf(first, last)
-            }
+            if (maxPerp / segLen < 0.11f) return listOf(first, last)
         }
 
-        // Circle / Oval
         var minX = Float.MAX_VALUE
         var maxX = Float.MIN_VALUE
         var minY = Float.MAX_VALUE
@@ -880,13 +1585,20 @@ class InkCanvasView(context: Context) : View(context) {
         return pts
     }
 
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        cancelPendingAutoInk()
+        velocityTracker?.recycle()
+        velocityTracker = null
+    }
+
     // ==================== SHARED RENDERING & SERIALIZATION ====================
 
     companion object {
 
         val fontStyles = listOf(
-            FontStyleSpec("Casual ✍️", "casual"),
-            FontStyleSpec("Cursive 🌸", "cursive"),
+            FontStyleSpec("Normal ✍️", "sans-serif"),
+            FontStyleSpec("Casual 🌸", "casual"),
             FontStyleSpec("Serif 📖", "serif"),
             FontStyleSpec("Soft 🌷", "sans-serif-light"),
             FontStyleSpec("Neat 🎀", "sans-serif-medium"),
@@ -894,7 +1606,7 @@ class InkCanvasView(context: Context) : View(context) {
         )
 
         fun resolveTypeface(fontIndex: Int, bold: Boolean, italic: Boolean): Typeface {
-            val family = fontStyles.getOrNull(fontIndex)?.family ?: "casual"
+            val family = fontStyles.getOrNull(fontIndex)?.family ?: "sans-serif"
             val style = when {
                 bold && italic -> Typeface.BOLD_ITALIC
                 bold -> Typeface.BOLD
@@ -904,20 +1616,27 @@ class InkCanvasView(context: Context) : View(context) {
             return Typeface.create(family, style)
         }
 
-        private fun containsArabic(text: String): Boolean =
+        fun containsArabic(text: String): Boolean =
             text.any { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' || it in '\u08A0'..'\u08FF' }
 
         fun buildTextLayout(
             s: TextSticker,
-            canvasW: Int,
+            pageW: Int,
             dm: DisplayMetrics
         ): StaticLayout {
             val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = s.color
                 textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, s.sizeSp, dm)
                 typeface = resolveTypeface(s.fontIndex, s.bold, s.italic)
+                isUnderlineText = s.underline
             }
-            val maxW = (canvasW * 0.78f).toInt().coerceAtLeast(180)
+            val maxW = (pageW - 36).coerceAtLeast(160)
+            var longest = 0f
+            for (line in s.text.split("\n")) {
+                longest = max(longest, tp.measureText(line))
+            }
+            val layoutW = (longest + 22f).toInt().coerceIn(70, maxW)
+
             val isRtl = containsArabic(s.text)
             val align = when (s.align) {
                 1 -> Layout.Alignment.ALIGN_CENTER
@@ -929,7 +1648,7 @@ class InkCanvasView(context: Context) : View(context) {
             } else {
                 TextDirectionHeuristics.FIRSTSTRONG_LTR
             }
-            return StaticLayout.Builder.obtain(s.text, 0, s.text.length, tp, maxW)
+            return StaticLayout.Builder.obtain(s.text, 0, s.text.length, tp, layoutW)
                 .setAlignment(align)
                 .setTextDirection(dir)
                 .setIncludePad(false)
@@ -938,25 +1657,26 @@ class InkCanvasView(context: Context) : View(context) {
 
         fun drawTextStickers(
             canvas: Canvas,
-            canvasW: Int,
+            pageW: Int,
             stickers: List<TextSticker>,
             dm: DisplayMetrics,
-            selectedIdx: Int,
+            selectedId: Long,
             borderPaint: Paint? = null
         ) {
-            stickers.forEachIndexed { idx, s ->
-                val layout = buildTextLayout(s, canvasW, dm)
+            for (s in stickers) {
+                val layout = buildTextLayout(s, pageW, dm)
+                val drawX = s.x.coerceIn(10f, (pageW - layout.width - 10f).coerceAtLeast(10f))
                 canvas.save()
-                canvas.translate(s.x, s.y)
-                if (idx == selectedIdx && borderPaint != null) {
-                    val pad = 12f
+                canvas.translate(drawX, s.y)
+                if (s.id == selectedId && borderPaint != null) {
+                    val pad = 10f
                     canvas.drawRoundRect(
                         -pad,
                         -pad,
                         layout.width + pad,
                         layout.height + pad,
-                        16f,
-                        16f,
+                        14f,
+                        14f,
                         borderPaint
                     )
                 }
@@ -1152,6 +1872,7 @@ class InkCanvasView(context: Context) : View(context) {
             val arr = JSONArray()
             for (rec in list) {
                 val obj = JSONObject()
+                obj.put("id", rec.id)
                 obj.put("m", rec.mode.name)
                 obj.put("c", rec.color)
                 obj.put("w", rec.width.toDouble())
@@ -1174,6 +1895,7 @@ class InkCanvasView(context: Context) : View(context) {
             val out = mutableListOf<StrokeRecord>()
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optLong("id", 0L)
                 val mode = try {
                     ToolMode.valueOf(obj.optString("m", ToolMode.PEN.name))
                 } catch (_: Exception) {
@@ -1196,7 +1918,7 @@ class InkCanvasView(context: Context) : View(context) {
                         )
                     }
                 }
-                out.add(StrokeRecord(mode, color, width, pts, stamp))
+                out.add(StrokeRecord(id, mode, color, width, pts, stamp))
             }
             return out
         }
@@ -1205,6 +1927,7 @@ class InkCanvasView(context: Context) : View(context) {
             val arr = JSONArray()
             for (s in list) {
                 val obj = JSONObject()
+                obj.put("id", s.id)
                 obj.put("t", s.text)
                 obj.put("x", s.x.toDouble())
                 obj.put("y", s.y.toDouble())
@@ -1213,6 +1936,7 @@ class InkCanvasView(context: Context) : View(context) {
                 obj.put("c", s.color)
                 obj.put("b", s.bold)
                 obj.put("i", s.italic)
+                obj.put("u", s.underline)
                 obj.put("a", s.align)
                 arr.put(obj)
             }
@@ -1227,14 +1951,16 @@ class InkCanvasView(context: Context) : View(context) {
                 if (txt.isEmpty()) continue
                 out.add(
                     TextSticker(
+                        id = obj.optLong("id", 0L),
                         text = txt,
                         x = obj.optDouble("x", 40.0).toFloat(),
                         y = obj.optDouble("y", 100.0).toFloat(),
                         fontIndex = obj.optInt("f", 0),
-                        sizeSp = obj.optDouble("sz", 20.0).toFloat(),
+                        sizeSp = obj.optDouble("sz", 22.0).toFloat(),
                         color = obj.optInt("c", Color.parseColor("#3D1E32")),
                         bold = obj.optBoolean("b", false),
                         italic = obj.optBoolean("i", false),
+                        underline = obj.optBoolean("u", false),
                         align = obj.optInt("a", 0)
                     )
                 )
