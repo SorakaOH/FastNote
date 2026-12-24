@@ -13,6 +13,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipEntry
@@ -27,13 +28,22 @@ class FastNoteLibrary(private val context: Context) {
         val isPdf: Boolean = false,
         val pageIndex: Int = 0,
         val zoomScale: Float = 1.0f,
-        val reopenOnLaunch: Boolean = true
+        val reopenOnLaunch: Boolean = true,
+        val pdfHash: String = ""
     )
 
     data class RecentEntry(
         val pathOrUri: String,
         val title: String,
-        val isPdf: Boolean
+        val isPdf: Boolean,
+        val lastOpenedMs: Long = 0L,
+        val pdfHash: String = ""
+    )
+
+    data class PdfImportResult(
+        val file: File,
+        val contentHash: String,
+        val newlyImported: Boolean
     )
 
     data class SafEntry(
@@ -49,6 +59,7 @@ class FastNoteLibrary(private val context: Context) {
     private val prefs = context.getSharedPreferences("fastnote_library_prefs", Context.MODE_PRIVATE)
 
     fun rootDir(): File = File(context.filesDir, "my_files").apply { if (!exists()) mkdirs() }
+    fun inboxDir(): File = File(rootDir(), "Inbox").apply { if (!exists()) mkdirs() }
     fun trashDir(): File = File(context.filesDir, "trash").apply { if (!exists()) mkdirs() }
     fun fontsDir(): File = File(context.filesDir, "custom_fonts").apply { if (!exists()) mkdirs() }
     fun sidecarsDir(): File = File(context.filesDir, "pdf_sidecars").apply { if (!exists()) mkdirs() }
@@ -90,6 +101,24 @@ class FastNoteLibrary(private val context: Context) {
         )
     }
 
+    fun listAllFolders(excludeDir: File? = null): List<File> {
+        val root = rootDir()
+        val excludePath = excludeDir?.canonicalPath
+        val result = mutableListOf<File>()
+        root.walkTopDown()
+            .filter { it.isDirectory }
+            .forEach { folder ->
+                val p = folder.canonicalPath
+                val excluded = excludePath != null &&
+                    (p == excludePath || p.startsWith(excludePath + File.separator))
+                if (!excluded) result.add(folder)
+            }
+        return result.sortedWith(
+            compareBy<File> { if (it.canonicalPath == root.canonicalPath) 0 else 1 }
+                .thenBy { relativeLabel(it).lowercase(Locale.ROOT) }
+        )
+    }
+
     fun createFolder(parent: File, rawName: String): File? {
         val clean = sanitizeName(rawName)
         if (clean.isEmpty()) return null
@@ -100,6 +129,7 @@ class FastNoteLibrary(private val context: Context) {
     fun renameItem(item: File, rawNewName: String): File? {
         val clean = sanitizeName(rawNewName)
         if (clean.isEmpty() || !item.exists()) return null
+        val oldCanonical = item.canonicalPath
         val targetName = if (item.isDirectory || item.extension.isEmpty()) {
             clean
         } else {
@@ -107,15 +137,40 @@ class FastNoteLibrary(private val context: Context) {
             "$base.${item.extension}"
         }
         val dst = File(item.parentFile ?: rootDir(), targetName)
-        return if (dst != item && !dst.exists() && item.renameTo(dst)) dst else null
+        if (dst == item || dst.exists()) return null
+        if (!item.renameTo(dst)) return null
+        remapPathsAfterChange(
+            oldCanonical = oldCanonical,
+            newCanonical = dst.canonicalPath,
+            isDirectory = dst.isDirectory,
+            newSingleTitle = if (dst.isDirectory) null else dst.nameWithoutExtension
+        )
+        return dst
     }
 
     fun moveItem(item: File, targetDir: File): File? {
         if (!item.exists() || !targetDir.isDirectory) return null
-        if (item.isDirectory && targetDir.canonicalPath.startsWith(item.canonicalPath)) return null
-        val dst = File(targetDir, item.name)
-        if (dst.exists()) return null
-        return if (item.renameTo(dst)) dst else null
+        val oldCanonical = item.canonicalPath
+        val targetCanonical = targetDir.canonicalPath
+        if (item.parentFile?.canonicalPath == targetCanonical) return item
+        if (item.isDirectory && (targetCanonical == oldCanonical || targetCanonical.startsWith(oldCanonical + File.separator))) {
+            return null
+        }
+        val desired = File(targetDir, item.name)
+        val dst = if (desired.exists()) {
+            if (item.isDirectory) uniqueFile(targetDir, item.name, "")
+            else uniqueFile(targetDir, item.nameWithoutExtension, item.extension)
+        } else {
+            desired
+        }
+        if (!item.renameTo(dst)) return null
+        remapPathsAfterChange(
+            oldCanonical = oldCanonical,
+            newCanonical = dst.canonicalPath,
+            isDirectory = dst.isDirectory,
+            newSingleTitle = null
+        )
+        return dst
     }
 
     fun relativeLabel(dir: File): String {
@@ -126,16 +181,153 @@ class FastNoteLibrary(private val context: Context) {
         return "My Files › " + rel.replace(File.separator, " › ")
     }
 
+    fun folderLabelForFile(file: File): String {
+        val parent = file.parentFile ?: return "My Files"
+        val rootPath = rootDir().canonicalPath
+        val parentPath = parent.canonicalPath
+        return if (parentPath == rootPath || parentPath.startsWith(rootPath + File.separator)) {
+            relativeLabel(parent)
+        } else {
+            "Device Storage"
+        }
+    }
+
+    fun isInsideLibrary(file: File): Boolean {
+        val rootPath = rootDir().canonicalPath
+        val filePath = file.canonicalPath
+        return filePath.startsWith(rootPath + File.separator)
+    }
+
+    // ==================== SMART PDF IMPORT, DEDUP & SIDECARS ====================
+
+    /**
+     * Copies any external PDF (e.g., opened from Telegram or Files) into My Files/Inbox so it stays
+     * accessible forever, shows up in the directory & Recent PDFs, and can be renamed or moved into
+     * folders without losing highlights/drawings.
+     * Deduplicates by SHA-256 content hash so opening the same PDF from Telegram twice reuses your
+     * organized file and all existing annotations.
+     */
+    fun importOrLocatePdf(uri: Uri, rawDisplayName: String, targetDir: File = inboxDir()): PdfImportResult {
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            val local = File(uri.path!!)
+            if (local.exists() && isInsideLibrary(local)) {
+                val hash = sha256File(local)
+                registerPdfHashPath(hash, local.absolutePath)
+                return PdfImportResult(local, hash, newlyImported = false)
+            }
+        }
+
+        val tempDir = File(context.cacheDir, "pdf_stage").apply { if (!exists()) mkdirs() }
+        val tempFile = File(tempDir, "stage_${System.nanoTime()}.pdf")
+        val contentHash: String
+        try {
+            val stream: InputStream = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                FileInputStream(File(uri.path!!))
+            } else {
+                context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Unable to read PDF")
+            }
+            val md = MessageDigest.getInstance("SHA-256")
+            DigestInputStream(stream, md).use { dis ->
+                FileOutputStream(tempFile).use { fos ->
+                    dis.copyTo(fos)
+                }
+            }
+            contentHash = md.digest().take(12).joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
+        }
+
+        // 1. Check indexed hash -> existing library file
+        val existing = findExistingPdfByHash(contentHash, tempFile.length())
+        if (existing != null && existing.exists()) {
+            tempFile.delete()
+            registerPdfHashPath(contentHash, existing.absolutePath)
+            return PdfImportResult(existing, contentHash, newlyImported = false)
+        }
+
+        // 2. Save permanently into targetDir (My Files/Inbox by default)
+        targetDir.mkdirs()
+        val cleanName = sanitizeName(rawDisplayName).ifEmpty { "Document" }
+        val base = cleanName.removeSuffix(".pdf").removeSuffix(".PDF").ifBlank { "Document" }
+        val destFile = uniqueFile(targetDir, base, "pdf")
+        if (!tempFile.renameTo(destFile)) {
+            tempFile.copyTo(destFile, overwrite = true)
+            tempFile.delete()
+        }
+        registerPdfHashPath(contentHash, destFile.absolutePath)
+        return PdfImportResult(destFile, contentHash, newlyImported = true)
+    }
+
+    fun getPdfSidecarFileByHash(contentHash: String): File =
+        File(sidecarsDir(), "pdf_h_$contentHash.json")
+
+    fun getPdfSidecarFile(pdfKey: String): File {
+        val hash = sha256Short(pdfKey)
+        return File(sidecarsDir(), "pdf_$hash.json")
+    }
+
+    private fun loadPdfHashMap(): MutableMap<String, String> {
+        val raw = prefs.getString("pdf_hash_index", null) ?: return mutableMapOf()
+        val out = mutableMapOf<String, String>()
+        try {
+            val obj = JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "")
+                if (v.isNotBlank()) out[k] = v
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun savePdfHashMap(map: Map<String, String>) {
+        val obj = JSONObject()
+        for ((k, v) in map) obj.put(k, v)
+        prefs.edit().putString("pdf_hash_index", obj.toString()).apply()
+    }
+
+    private fun registerPdfHashPath(hash: String, path: String) {
+        if (hash.isBlank() || path.isBlank()) return
+        val map = loadPdfHashMap()
+        if (map[hash] != path) {
+            map[hash] = path
+            savePdfHashMap(map)
+        }
+    }
+
+    private fun findExistingPdfByHash(hash: String, expectedSize: Long): File? {
+        val map = loadPdfHashMap()
+        val mapped = map[hash]?.let { File(it) }
+        if (mapped != null && mapped.exists() && isInsideLibrary(mapped)) {
+            return mapped
+        }
+        // Fallback scan by exact file size + hash (covers restored backups)
+        rootDir().walkTopDown()
+            .filter { it.isFile && it.extension.equals("pdf", true) && it.length() == expectedSize }
+            .forEach { candidate ->
+                if (sha256File(candidate) == hash) {
+                    return candidate
+                }
+            }
+        return null
+    }
+
     // ==================== 30-DAY TRASH & RESTORE ====================
 
     fun moveToTrash(item: File): Boolean {
         if (!item.exists()) return false
         val rootPath = rootDir().canonicalPath
-        val relPath = item.canonicalPath.removePrefix(rootPath).trimStart(File.separatorChar)
+        val oldCanonical = item.canonicalPath
+        val relPath = oldCanonical.removePrefix(rootPath).trimStart(File.separatorChar)
         val stamp = "${System.currentTimeMillis()}_${item.name}"
         val dst = File(trashDir(), stamp)
         if (!item.renameTo(dst)) return false
         File(trashDir(), "$stamp.trashmeta").writeText(relPath, Charsets.UTF_8)
+        removeRecentByPrefix(oldCanonical)
         return true
     }
 
@@ -176,7 +368,7 @@ class FastNoteLibrary(private val context: Context) {
         }
     }
 
-    // ==================== IMPORT FILES, FONTS & PDF SIDECARS ====================
+    // ==================== IMPORT FILES & FONTS ====================
 
     fun importFileIntoDir(uri: Uri, targetDir: File, displayName: String): File? {
         targetDir.mkdirs()
@@ -188,6 +380,9 @@ class FastNoteLibrary(private val context: Context) {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(outFile).use { output -> input.copyTo(output) }
             } ?: return null
+            if (outFile.extension.equals("pdf", true)) {
+                registerPdfHashPath(sha256File(outFile), outFile.absolutePath)
+            }
             outFile
         } catch (_: Exception) {
             outFile.delete()
@@ -207,11 +402,6 @@ class FastNoteLibrary(private val context: Context) {
 
     fun getDefaultFontName(): String? = prefs.getString("default_custom_font", null)
 
-    fun getPdfSidecarFile(pdfKey: String): File {
-        val hash = sha256Short(pdfKey)
-        return File(sidecarsDir(), "pdf_$hash.json")
-    }
-
     // ==================== REOPEN SESSION & RECENTS ====================
 
     fun saveSession(state: SessionState) {
@@ -222,6 +412,7 @@ class FastNoteLibrary(private val context: Context) {
             .putInt("last_page", state.pageIndex)
             .putFloat("last_zoom", state.zoomScale)
             .putBoolean("reopen_on_launch", state.reopenOnLaunch)
+            .putString("last_pdf_hash", state.pdfHash)
             .apply()
     }
 
@@ -231,24 +422,30 @@ class FastNoteLibrary(private val context: Context) {
         isPdf = prefs.getBoolean("last_is_pdf", false),
         pageIndex = prefs.getInt("last_page", 0),
         zoomScale = prefs.getFloat("last_zoom", 1.0f),
-        reopenOnLaunch = prefs.getBoolean("reopen_on_launch", true)
+        reopenOnLaunch = prefs.getBoolean("reopen_on_launch", true),
+        pdfHash = prefs.getString("last_pdf_hash", "").orEmpty()
     )
 
     fun setReopenOnLaunch(enabled: Boolean) {
         prefs.edit().putBoolean("reopen_on_launch", enabled).apply()
     }
 
-    fun addRecent(pathOrUri: String, title: String, isPdf: Boolean) {
+    fun addRecent(pathOrUri: String, title: String, isPdf: Boolean, pdfHash: String = "") {
         if (pathOrUri.isBlank()) return
-        val existing = getRecents().filterNot { it.pathOrUri == pathOrUri }.toMutableList()
-        existing.add(0, RecentEntry(pathOrUri, title, isPdf))
-        val arr = JSONArray()
-        existing.take(10).forEach { e ->
-            arr.put(JSONObject().apply {
-                put("p", e.pathOrUri); put("t", e.title); put("pdf", e.isPdf)
-            })
-        }
-        prefs.edit().putString("recent_list", arr.toString()).apply()
+        val existing = getRecents().filterNot { entry ->
+            entry.pathOrUri == pathOrUri || (pdfHash.isNotBlank() && entry.pdfHash == pdfHash)
+        }.toMutableList()
+        existing.add(
+            0,
+            RecentEntry(
+                pathOrUri = pathOrUri,
+                title = title,
+                isPdf = isPdf,
+                lastOpenedMs = System.currentTimeMillis(),
+                pdfHash = pdfHash
+            )
+        )
+        saveRecents(existing.take(40))
     }
 
     fun getRecents(): List<RecentEntry> {
@@ -258,10 +455,98 @@ class FastNoteLibrary(private val context: Context) {
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val p = o.optString("p", "")
-                if (p.isBlank()) null else RecentEntry(p, o.optString("t", "Note"), o.optBoolean("pdf", false))
+                if (p.isBlank()) null
+                else RecentEntry(
+                    pathOrUri = p,
+                    title = o.optString("t", "Note"),
+                    isPdf = o.optBoolean("pdf", false),
+                    lastOpenedMs = o.optLong("ts", 0L),
+                    pdfHash = o.optString("h", "")
+                )
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    fun getRecentPdfs(): List<RecentEntry> {
+        return getRecents().filter { entry ->
+            if (!entry.isPdf) return@filter false
+            if (entry.pathOrUri.startsWith("/")) File(entry.pathOrUri).exists()
+            else true
+        }
+    }
+
+    private fun saveRecents(list: List<RecentEntry>) {
+        val arr = JSONArray()
+        list.forEach { e ->
+            arr.put(JSONObject().apply {
+                put("p", e.pathOrUri)
+                put("t", e.title)
+                put("pdf", e.isPdf)
+                put("ts", e.lastOpenedMs)
+                if (e.pdfHash.isNotBlank()) put("h", e.pdfHash)
+            })
+        }
+        prefs.edit().putString("recent_list", arr.toString()).apply()
+    }
+
+    private fun removeRecentByPrefix(canonicalPrefix: String) {
+        val updated = getRecents().filterNot { e ->
+            e.pathOrUri == canonicalPrefix || e.pathOrUri.startsWith(canonicalPrefix + File.separator)
+        }
+        saveRecents(updated)
+    }
+
+    private fun remapPathsAfterChange(
+        oldCanonical: String,
+        newCanonical: String,
+        isDirectory: Boolean,
+        newSingleTitle: String?
+    ) {
+        fun remap(path: String): String {
+            return when {
+                path == oldCanonical -> newCanonical
+                isDirectory && path.startsWith(oldCanonical + File.separator) ->
+                    newCanonical + path.removePrefix(oldCanonical)
+                else -> path
+            }
+        }
+
+        // 1. Update recent entries
+        val recents = getRecents().map { e ->
+            val remapped = remap(e.pathOrUri)
+            if (remapped != e.pathOrUri) {
+                val updatedTitle = if (!isDirectory && newSingleTitle != null) newSingleTitle else e.title
+                e.copy(pathOrUri = remapped, title = updatedTitle)
+            } else {
+                e
+            }
+        }
+        saveRecents(recents)
+
+        // 2. Update PDF hash index
+        val hashMap = loadPdfHashMap()
+        var hashChanged = false
+        for ((k, v) in hashMap.toList()) {
+            val remapped = remap(v)
+            if (remapped != v) {
+                hashMap[k] = remapped
+                hashChanged = true
+            }
+        }
+        if (hashChanged) savePdfHashMap(hashMap)
+
+        // 3. Update last session
+        val sess = loadSession()
+        val remappedSess = remap(sess.pathOrUri)
+        if (remappedSess != sess.pathOrUri) {
+            saveSession(
+                sess.copy(
+                    pathOrUri = remappedSess,
+                    title = if (!isDirectory && newSingleTitle != null) newSingleTitle else sess.title
+                )
+            )
         }
     }
 
@@ -365,6 +650,9 @@ class FastNoteLibrary(private val context: Context) {
                         if (outFile.canonicalPath.startsWith(rootPrefix)) {
                             outFile.parentFile?.mkdirs()
                             FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                            if (top == "my_files" && outFile.extension.equals("pdf", true)) {
+                                registerPdfHashPath(sha256File(outFile), outFile.absolutePath)
+                            }
                             restored++
                         }
                     }
@@ -379,7 +667,7 @@ class FastNoteLibrary(private val context: Context) {
     // ==================== HELPERS ====================
 
     private fun sanitizeName(raw: String): String =
-        raw.trim().replace(Regex("[\\/:*?\"<>|\r\n\t]+"), "_").trim(' ', '.')
+        raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]+"), "_").trim(' ', '.')
 
     private fun uniqueFile(dir: File, base: String, ext: String): File {
         fun build(suffix: String): File =
@@ -396,5 +684,18 @@ class FastNoteLibrary(private val context: Context) {
     private fun sha256Short(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return digest.take(10).joinToString("") { "%02x".format(it) }
+    }
+
+    fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        FileInputStream(file).use { fis ->
+            var r = fis.read(buf)
+            while (r > 0) {
+                md.update(buf, 0, r)
+                r = fis.read(buf)
+            }
+        }
+        return md.digest().take(12).joinToString("") { "%02x".format(it) }
     }
 }
