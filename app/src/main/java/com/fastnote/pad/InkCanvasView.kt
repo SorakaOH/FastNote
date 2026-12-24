@@ -1,5 +1,8 @@
 package com.fastnote.pad
 
+import android.view.HapticFeedbackConstants
+import android.os.Looper
+import android.os.Handler
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BlendMode
@@ -66,6 +69,12 @@ class InkCanvasView(context: Context) : View(context) {
         RECT("Box"),
         OVAL("Oval"),
         TRIANGLE("Triangle")
+    }
+
+    enum class StabilizerLevel(val label: String, val alpha: Float) {
+        OFF("Off", 1.0f),
+        GENTLE("Gentle", 0.56f),
+        STEADY("Steady", 0.34f)
     }
 
     enum class PaperStyle(val label: String) {
@@ -138,6 +147,7 @@ class InkCanvasView(context: Context) : View(context) {
     var onStickerDoubleTap: ((Int, TextSticker) -> Unit)? = null
     var onTextTapEmpty: ((Int, Float, Float) -> Unit)? = null
     var onContentChanged: (() -> Unit)? = null
+    var onGestureUndoRedo: ((isRedo: Boolean, didAct: Boolean) -> Unit)? = null
 
     // ==================== DOCUMENT STATE ====================
 
@@ -178,6 +188,21 @@ class InkCanvasView(context: Context) : View(context) {
     private var currentTapeColor: Int = Color.parseColor("#F8BBD0")
     private var neatnessPasses: Int = 1
     private var stylusOnlyMode: Boolean = false
+    private var contentDirty: Boolean = false
+    private var stabilizerLevel: StabilizerLevel = StabilizerLevel.GENTLE
+    private var stabX: Float = 0f
+    private var stabY: Float = 0f
+    private var holdStraightenEnabled: Boolean = true
+    private var holdSnappedLine: Boolean = false
+    private var holdAnchorX: Float = 0f
+    private var holdAnchorY: Float = 0f
+    private val holdHandler = Handler(Looper.getMainLooper())
+    private val holdStraightenRunnable = Runnable { tryHoldStraightenActiveStroke() }
+    private var multiTapStartTime: Long = 0L
+    private var multiTapMaxPointers: Int = 0
+    private var multiTapMoved: Boolean = false
+    private var multiTapDownX: Float = 0f
+    private var multiTapDownY: Float = 0f
 
     // ==================== VIEWPORT & GESTURES ====================
 
@@ -317,6 +342,24 @@ class InkCanvasView(context: Context) : View(context) {
     fun getTapeColor(): Int = currentTapeColor
     fun getNeatnessPasses(): Int = neatnessPasses
     fun isStylusOnlyMode(): Boolean = stylusOnlyMode
+
+    fun setStabilizerLevel(level: StabilizerLevel) {
+        stabilizerLevel = level
+    }
+
+    fun getStabilizerLevel(): StabilizerLevel = stabilizerLevel
+
+    fun setHoldStraightenEnabled(enabled: Boolean) {
+        holdStraightenEnabled = enabled
+    }
+
+    fun isHoldStraightenEnabled(): Boolean = holdStraightenEnabled
+
+    fun isDirty(): Boolean = contentDirty
+
+    fun markClean() {
+        contentDirty = false
+    }
     fun getZoomScale(): Float = zoomScale
     fun getSelectedStickerId(): Long = selectedStickerId
     fun getSelectedStickerPage(): Int = selectedStickerPage
@@ -440,6 +483,7 @@ class InkCanvasView(context: Context) : View(context) {
         pageCount++
         val newIndex = pageCount - 1
         scrollToPage(newIndex)
+        contentDirty = true
         onContentChanged?.invoke()
         notifyViewportIfNeeded()
         invalidate()
@@ -452,6 +496,7 @@ class InkCanvasView(context: Context) : View(context) {
         pageCount++
         clearAllBitmaps()
         scrollToPage(target)
+        contentDirty = true
         onContentChanged?.invoke()
         notifyViewportIfNeeded()
         invalidate()
@@ -470,6 +515,7 @@ class InkCanvasView(context: Context) : View(context) {
         if (bookmarkedPages.contains(src)) bookmarkedPages.add(dst)
         clearAllBitmaps()
         scrollToPage(dst)
+        contentDirty = true
         onContentChanged?.invoke()
         notifyViewportIfNeeded()
         invalidate()
@@ -500,6 +546,7 @@ class InkCanvasView(context: Context) : View(context) {
         clearAllBitmaps()
         clearStickerSelection()
         scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
+        contentDirty = true
         onContentChanged?.invoke()
         notifyViewportIfNeeded()
         invalidate()
@@ -512,6 +559,7 @@ class InkCanvasView(context: Context) : View(context) {
         } else {
             bookmarkedPages.add(pageIndex); true
         }
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
         return added
@@ -555,6 +603,7 @@ class InkCanvasView(context: Context) : View(context) {
             }
         }
         list.hashCode()
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
     }
@@ -568,6 +617,7 @@ class InkCanvasView(context: Context) : View(context) {
         undoStack.add(HistoryAction.StickerRemoved(selectedStickerPage, removed.copy()))
         redoStack.clear()
         clearStickerSelection()
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
         return true
@@ -599,7 +649,8 @@ class InkCanvasView(context: Context) : View(context) {
         }
         if (changed) {
             rebuildPageCache(pageIndex)
-            onContentChanged?.invoke()
+            contentDirty = true
+        onContentChanged?.invoke()
             invalidate()
         }
     }
@@ -633,6 +684,7 @@ class InkCanvasView(context: Context) : View(context) {
             }
         }
         redoStack.add(act)
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
     }
@@ -666,6 +718,7 @@ class InkCanvasView(context: Context) : View(context) {
             }
         }
         undoStack.add(act)
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
     }
@@ -680,6 +733,7 @@ class InkCanvasView(context: Context) : View(context) {
         pageStickers[pageIndex]?.clear()
         if (selectedStickerPage == pageIndex) clearStickerSelection()
         rebuildPageCache(pageIndex)
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
     }
@@ -1213,17 +1267,29 @@ class InkCanvasView(context: Context) : View(context) {
         if (action == MotionEvent.ACTION_DOWN) {
             onCanvasInteractionStarted?.invoke()
             isMultiTouchGesture = false
+            multiTapStartTime = event.eventTime
+            multiTapMaxPointers = 1
+            multiTapMoved = false
+            multiTapDownX = event.x
+            multiTapDownY = event.y
         }
 
         if (action == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
             abortActiveDrawing()
             dragStickerId = -1L
             overScroller.forceFinished(true)
+            if (!isMultiTouchGesture) {
+                multiTapStartTime = event.eventTime
+                multiTapMoved = false
+            }
+            multiTapMaxPointers = max(multiTapMaxPointers, event.pointerCount)
             isMultiTouchGesture = true
             isScrollingGesture = true
             scrollMoved = true
             lastScrollTouchX = avgTouchX(event)
             lastScrollTouchY = avgTouchY(event)
+            multiTapDownX = lastScrollTouchX
+            multiTapDownY = lastScrollTouchY
             velocityTracker?.recycle()
             velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
             return true
@@ -1296,6 +1362,12 @@ class InkCanvasView(context: Context) : View(context) {
                 activePoints.add(StrokePoint(localX, localY, t))
                 activePath.reset()
                 activePath.moveTo(localX, localY)
+                stabX = localX
+                stabY = localY
+                holdSnappedLine = false
+                holdAnchorX = localX
+                holdAnchorY = localY
+                holdHandler.removeCallbacks(holdStraightenRunnable)
                 if (currentMode == ToolMode.ERASER) {
                     lastEraserX = localX
                     lastEraserY = localY
@@ -1306,16 +1378,52 @@ class InkCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 val targetPage = if (activeStrokePage >= 0) activeStrokePage else pageIdx
-                val (_, _, lyRaw) = screenToPageLocal(event.x, event.y)
                 val s = max(0.01f, totalScale())
-                val lx = ((event.x - pageLeftScreen(s)) / s).coerceIn(0f, pageWidthPx.toFloat())
+                val rawX = ((event.x - pageLeftScreen(s)) / s).coerceIn(0f, pageWidthPx.toFloat())
                 val stride = (pageHeightPx + pageGapPx).toFloat()
                 val docY = (event.y + scrollYPos) / s
-                val ly = (docY - targetPage * stride).coerceIn(0f, pageHeightPx.toFloat())
-                lyRaw.hashCode()
+                val rawY = (docY - targetPage * stride).coerceIn(0f, pageHeightPx.toFloat())
+
+                if (holdSnappedLine && activePoints.isNotEmpty()) {
+                    val startPt = activePoints.first()
+                    activePath.reset()
+                    activePath.moveTo(startPt.x, startPt.y)
+                    activePath.lineTo(rawX, rawY)
+                    if (activePoints.size > 1) {
+                        activePoints[activePoints.lastIndex] = StrokePoint(rawX, rawY, t)
+                    } else {
+                        activePoints.add(StrokePoint(rawX, rawY, t))
+                    }
+                    invalidate()
+                    return true
+                }
 
                 val last = activePoints.lastOrNull()
-                if (last == null || hypot(lx - last.x, ly - last.y) >= 1.5f) {
+                if (last == null || hypot(rawX - last.x, rawY - last.y) >= 2.5f) {
+                    val lx: Float
+                    val ly: Float
+                    if (currentMode != ToolMode.ERASER && stabilizerLevel != StabilizerLevel.OFF) {
+                        val a = stabilizerLevel.alpha
+                        stabX += (rawX - stabX) * a
+                        stabY += (rawY - stabY) * a
+                        lx = stabX
+                        ly = stabY
+                    } else {
+                        lx = rawX
+                        ly = rawY
+                    }
+
+                    if (holdStraightenEnabled &&
+                        currentMode in listOf(ToolMode.PEN, ToolMode.PENCIL, ToolMode.FOUNTAIN, ToolMode.GLOW, ToolMode.DASHED, ToolMode.HIGHLIGHTER)
+                    ) {
+                        if (hypot(lx - holdAnchorX, ly - holdAnchorY) > 6f) {
+                            holdAnchorX = lx
+                            holdAnchorY = ly
+                            holdHandler.removeCallbacks(holdStraightenRunnable)
+                            holdHandler.postDelayed(holdStraightenRunnable, 450L)
+                        }
+                    }
+
                     if (last != null) {
                         activePath.quadTo(last.x, last.y, (last.x + lx) * 0.5f, (last.y + ly) * 0.5f)
                         if (currentMode == ToolMode.ERASER) {
@@ -1331,10 +1439,15 @@ class InkCanvasView(context: Context) : View(context) {
                 }
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                holdHandler.removeCallbacks(holdStraightenRunnable)
+                val wasSnapped = holdSnappedLine
+                holdSnappedLine = false
                 val targetPage = activeStrokePage
                 showEraserCursor = false
                 if (targetPage >= 0 && activePoints.isNotEmpty() && event.actionMasked == MotionEvent.ACTION_UP) {
-                    val finalPts = if (isBeautifyEligible(currentMode) && neatnessPasses > 0) {
+                    val finalPts = if (wasSnapped && activePoints.size >= 2) {
+                        listOf(activePoints.first(), activePoints.last())
+                    } else if (isBeautifyEligible(currentMode) && neatnessPasses > 0) {
                         smoothStrokePoints(activePoints, neatnessPasses)
                     } else {
                         activePoints.toList()
@@ -1495,7 +1608,8 @@ class InkCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (strokeEraseDeletedAny) {
-                    onContentChanged?.invoke()
+                    contentDirty = true
+        onContentChanged?.invoke()
                 }
                 strokeEraseDeletedAny = false
             }
@@ -1566,7 +1680,8 @@ class InkCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (dragStickerId >= 0L) {
-                    onContentChanged?.invoke()
+                    contentDirty = true
+        onContentChanged?.invoke()
                 }
                 dragStickerId = -1L
                 dragStickerPage = -1
@@ -1592,13 +1707,20 @@ class InkCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 velocityTracker?.addMovement(event)
-                if (!scaleDetector.isInProgress) {
+                if (scaleDetector.isInProgress) {
+                    multiTapMoved = true
+                } else {
                     val ax = avgTouchX(event)
                     val ay = avgTouchY(event)
                     val dx = lastScrollTouchX - ax
                     val dy = lastScrollTouchY - ay
                     if (abs(ax - scrollTouchDownX) > touchSlop || abs(ay - scrollTouchDownY) > touchSlop) {
                         scrollMoved = true
+                    }
+                    if (isMultiTouchGesture &&
+                        (abs(ax - multiTapDownX) > touchSlop * 1.5f || abs(ay - multiTapDownY) > touchSlop * 1.5f)
+                    ) {
+                        multiTapMoved = true
                     }
                     scrollXPos = (scrollXPos + dx).coerceIn(0f, maxScrollX())
                     scrollYPos = (scrollYPos + dy).coerceIn(0f, maxScrollY())
@@ -1617,6 +1739,27 @@ class InkCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
+                val isMultiTap = isMultiTouchGesture &&
+                    !multiTapMoved &&
+                    multiTapMaxPointers >= 2 &&
+                    (event.eventTime - multiTapStartTime) <= 340L
+                if (isMultiTap) {
+                    if (multiTapMaxPointers == 2) {
+                        val canAct = undoStack.isNotEmpty()
+                        if (canAct) undo()
+                        onGestureUndoRedo?.invoke(false, canAct)
+                    } else {
+                        val canAct = redoStack.isNotEmpty()
+                        if (canAct) redo()
+                        onGestureUndoRedo?.invoke(true, canAct)
+                    }
+                    velocityTracker?.recycle()
+                    velocityTracker = null
+                    isScrollingGesture = false
+                    isMultiTouchGesture = false
+                    multiTapMaxPointers = 0
+                    return true
+                }
                 if (!isMultiTouchGesture && !scrollMoved && allowTapInspect) {
                     val (pIdx, lx, ly) = screenToPageLocal(event.x, event.y)
                     if (!toggleTapeAt(pIdx, lx, ly)) {
@@ -1675,7 +1818,8 @@ class InkCanvasView(context: Context) : View(context) {
                     undoStack.add(HistoryAction.TapeToggled(pageIdx, r.id, r.tapeHidden, newHidden))
                     redoStack.clear()
                     rebuildPageCache(pageIdx)
-                    onContentChanged?.invoke()
+                    contentDirty = true
+        onContentChanged?.invoke()
                     invalidate()
                     return true
                 }
@@ -1708,12 +1852,42 @@ class InkCanvasView(context: Context) : View(context) {
     }
 
     private fun abortActiveDrawing() {
+        holdHandler.removeCallbacks(holdStraightenRunnable)
+        holdSnappedLine = false
         activeStrokePage = -1
         activePoints.clear()
         activePath.reset()
         activeStrokeStart = null
         activeStrokeEnd = null
         showEraserCursor = false
+    }
+
+    private fun tryHoldStraightenActiveStroke() {
+        if (!holdStraightenEnabled || holdSnappedLine) return
+        if (activeStrokePage < 0 || activePoints.size < 4) return
+        if (currentMode !in listOf(ToolMode.PEN, ToolMode.PENCIL, ToolMode.FOUNTAIN, ToolMode.GLOW, ToolMode.DASHED, ToolMode.HIGHLIGHTER)) {
+            return
+        }
+        val first = activePoints.first()
+        val last = activePoints.last()
+        val lineLen = hypot(last.x - first.x, last.y - first.y)
+        if (lineLen < 42f) return
+        var maxDev = 0f
+        for (pt in activePoints) {
+            val d = distToSegment(pt.x, pt.y, first.x, first.y, last.x, last.y)
+            if (d > maxDev) maxDev = d
+        }
+        if (maxDev <= max(36f, lineLen * 0.22f)) {
+            holdSnappedLine = true
+            activePoints.clear()
+            activePoints.add(first)
+            activePoints.add(last)
+            activePath.reset()
+            activePath.moveTo(first.x, first.y)
+            activePath.lineTo(last.x, last.y)
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            invalidate()
+        }
     }
 
     private fun commitStroke(pageIdx: Int, rec: StrokeRecord) {
@@ -1736,6 +1910,7 @@ class InkCanvasView(context: Context) : View(context) {
                 }
             }
         }
+        contentDirty = true
         onContentChanged?.invoke()
         invalidate()
     }
@@ -2024,6 +2199,8 @@ class InkCanvasView(context: Context) : View(context) {
                 }
             }
             fontStyles = list
+            textLayoutFontsVersion++
+            synchronized(textLayoutCache) { textLayoutCache.clear() }
         }
 
         fun findFontIndexByName(fileName: String?): Int {
@@ -2061,7 +2238,16 @@ class InkCanvasView(context: Context) : View(context) {
         fun containsArabic(text: String): Boolean =
             text.any { it in '\u0600'..'\u06FF' || it in '\u0750'..'\u077F' || it in '\u08A0'..'\u08FF' }
 
+        private var textLayoutFontsVersion = 1
+        private val textLayoutCache = object : LinkedHashMap<String, StaticLayout>(48, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, StaticLayout>?): Boolean = size > 48
+        }
+
         fun buildTextLayout(s: TextSticker, pageW: Int, dm: DisplayMetrics): StaticLayout {
+            val cacheKey = "$textLayoutFontsVersion|$pageW|${dm.scaledDensity}|${s.fontIndex}|${s.sizeSp}|${s.color}|${s.bold}|${s.italic}|${s.underline}|${s.align}|${s.text}"
+            synchronized(textLayoutCache) {
+                textLayoutCache[cacheKey]?.let { return it }
+            }
             val customActive = isCustomFont(s.fontIndex) &&
                 (fontStyles.getOrNull(s.fontIndex)?.filePath != null || farahTypeface != null)
             val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -2088,11 +2274,15 @@ class InkCanvasView(context: Context) : View(context) {
                 else -> if (isRtl) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_OPPOSITE
             }
             val dir = if (isRtl) TextDirectionHeuristics.RTL else TextDirectionHeuristics.FIRSTSTRONG_LTR
-            return StaticLayout.Builder.obtain(s.text, 0, s.text.length, tp, layoutW)
+            val built = StaticLayout.Builder.obtain(s.text, 0, s.text.length, tp, layoutW)
                 .setAlignment(align)
                 .setTextDirection(dir)
                 .setIncludePad(true)
                 .build()
+            synchronized(textLayoutCache) {
+                textLayoutCache[cacheKey] = built
+            }
+            return built
         }
 
         fun drawTextStickers(canvas: Canvas, stickers: List<TextSticker>, pageW: Int, dm: DisplayMetrics) {
