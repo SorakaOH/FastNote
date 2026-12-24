@@ -54,7 +54,6 @@ import com.google.mlkit.vision.digitalink.recognition.DigitalInkRecognizerOption
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -160,7 +159,8 @@ class MainActivity : AppCompatActivity() {
     private var currentNoteFilePath: String? = null
     private var currentLibraryDir: File? = null
     private var isPdfOpen = false
-    private var currentPdfKey: String? = null
+    private var currentPdfKey: String? = null       // SHA-256 content hash of the open PDF
+    private var currentPdfFilePath: String? = null  // Persistent local file path inside My Files
     private var pendingExport: PendingExport? = null
     private var lastRecognizedText = ""
     private var darkChrome = false
@@ -308,7 +308,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== LIFECYCLE ====================
+    // ==================== LIFECYCLE & EXTERNAL PDF INTENTS ====================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -322,13 +322,47 @@ class MainActivity : AppCompatActivity() {
 
         setupUi()
 
-        val session = library.loadSession()
-        if (session.reopenOnLaunch && session.pathOrUri.isNotBlank()) {
-            reopenSession(session, quietIfMissing = true)
-        } else if (InkCanvasView.isFarahLoaded()) {
-            showWhisper("Farah font ready ✨")
+        val incomingPdfUri = extractPdfUriFromIntent(intent)
+        if (incomingPdfUri != null) {
+            openPdf(incomingPdfUri)
         } else {
-            showWhisper("Tip: import farah.ttf via عربي → Font (.ttf)")
+            val session = library.loadSession()
+            if (session.reopenOnLaunch && session.pathOrUri.isNotBlank()) {
+                reopenSession(session, quietIfMissing = true)
+            } else if (InkCanvasView.isFarahLoaded()) {
+                showWhisper("Farah font ready ✨")
+            } else {
+                showWhisper("Tip: import farah.ttf via عربي → Font (.ttf)")
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val incomingPdfUri = extractPdfUriFromIntent(intent)
+        if (incomingPdfUri != null) {
+            closePopover()
+            openPdf(incomingPdfUri)
+        }
+    }
+
+    private fun extractPdfUriFromIntent(intent: Intent?): Uri? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                intent.data ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            Intent.ACTION_SEND -> {
+                val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                streamUri ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            else -> null
         }
     }
 
@@ -353,20 +387,37 @@ class MainActivity : AppCompatActivity() {
         val zoom = inkCanvas.getZoomScale()
         val reopenEnabled = library.loadSession().reopenOnLaunch
         if (isPdfOpen && !currentPdfKey.isNullOrBlank()) {
-            val sidecar = library.getPdfSidecarFile(currentPdfKey!!)
+            val hash = currentPdfKey!!
+            val sidecar = library.getPdfSidecarFileByHash(hash)
             saveNoteToFile(sidecar, currentNoteTitle, quiet = true)
+            val savedPath = currentPdfFilePath ?: hash
             library.saveSession(
-                FastNoteLibrary.SessionState(currentPdfKey!!, currentNoteTitle, true, page, zoom, reopenEnabled)
+                FastNoteLibrary.SessionState(
+                    pathOrUri = savedPath,
+                    title = currentNoteTitle,
+                    isPdf = true,
+                    pageIndex = page,
+                    zoomScale = zoom,
+                    reopenOnLaunch = reopenEnabled,
+                    pdfHash = hash
+                )
             )
-            library.addRecent(currentPdfKey!!, currentNoteTitle, true)
+            library.addRecent(savedPath, currentNoteTitle, isPdf = true, pdfHash = hash)
         } else if (inkCanvas.hasAnyContent() || currentNoteFilePath != null) {
             val target = currentNoteFilePath?.let { File(it) } ?: autosaveFile()
             saveNoteToFile(target, currentNoteTitle, quiet = true)
             library.saveSession(
-                FastNoteLibrary.SessionState(target.absolutePath, currentNoteTitle, false, page, zoom, reopenEnabled)
+                FastNoteLibrary.SessionState(
+                    pathOrUri = target.absolutePath,
+                    title = currentNoteTitle,
+                    isPdf = false,
+                    pageIndex = page,
+                    zoomScale = zoom,
+                    reopenOnLaunch = reopenEnabled
+                )
             )
             if (target != autosaveFile()) {
-                library.addRecent(target.absolutePath, currentNoteTitle, false)
+                library.addRecent(target.absolutePath, currentNoteTitle, isPdf = false)
             }
         }
     }
@@ -380,7 +431,16 @@ class MainActivity : AppCompatActivity() {
         if (session.pathOrUri.isBlank()) return
         if (session.isPdf) {
             try {
-                openPdf(Uri.parse(session.pathOrUri), restorePage = session.pageIndex, restoreZoom = session.zoomScale)
+                if (session.pathOrUri.startsWith("/")) {
+                    val f = File(session.pathOrUri)
+                    if (f.exists()) {
+                        openPdf(Uri.fromFile(f), restorePage = session.pageIndex, restoreZoom = session.zoomScale)
+                    } else if (!quietIfMissing) {
+                        showWhisper("PDF file not found")
+                    }
+                } else {
+                    openPdf(Uri.parse(session.pathOrUri), restorePage = session.pageIndex, restoreZoom = session.zoomScale)
+                }
             } catch (_: Exception) {
                 if (!quietIfMissing) showWhisper("Could not reopen PDF")
             }
@@ -672,7 +732,7 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(hideWhisperRunnable)
         whisperPill.text = msg
         whisperPill.visibility = View.VISIBLE
-        mainHandler.postDelayed(hideWhisperRunnable, 2400L)
+        mainHandler.postDelayed(hideWhisperRunnable, 2600L)
     }
 
     // ==================== POPOVERS ====================
@@ -742,6 +802,7 @@ class MainActivity : AppCompatActivity() {
             closePdfResources()
             isPdfOpen = false
             currentPdfKey = null
+            currentPdfFilePath = null
             currentNoteFilePath = null
             currentNoteTitle = "Study Note"
             titleTextView.text = currentNoteTitle
@@ -768,6 +829,7 @@ class MainActivity : AppCompatActivity() {
         val r3 = makeChipRow()
         r3.addView(makeChip("💾 Save Note") { closePopover(); showSaveNoteDialog() })
         r3.addView(makeChip("📂 My Files") { closePopover(); showMyFilesDialog(currentLibraryDir ?: library.rootDir()) })
+        r3.addView(makeChip("🕒 Recent PDFs") { closePopover(); showMyFilesDialog(library.rootDir(), showRecentPdfsTab = true) })
         r3.addView(makeChip("↩ Reopen Last") { closePopover(); reopenSession(library.loadSession()) })
         card.addView(wrapHorizontal(r3))
     }
@@ -972,10 +1034,19 @@ class MainActivity : AppCompatActivity() {
             closePopover()
             openPdfLauncher.launch(arrayOf("application/pdf"))
         })
-        r1.addView(makeChip("Save As…") {
+        r1.addView(makeChip("🕒 Recent PDFs") {
             closePopover()
-            showSaveExportDialog(ExportFormat.PDF, shareToTelegram = false)
+            showMyFilesDialog(library.rootDir(), showRecentPdfsTab = true)
         })
+        if (isPdfOpen && !currentPdfFilePath.isNullOrBlank()) {
+            val f = File(currentPdfFilePath!!)
+            if (f.exists()) {
+                r1.addView(makeChip("📁 Move to Folder") {
+                    closePopover()
+                    showMoveToFolderDialog(f, f.parentFile ?: library.rootDir(), returnToDialog = false)
+                })
+            }
+        }
         r1.addView(makeChip("Telegram", active = true, activeColor = colorTelegramBlue) {
             closePopover()
             showSaveExportDialog(ExportFormat.PDF, shareToTelegram = true)
@@ -983,6 +1054,10 @@ class MainActivity : AppCompatActivity() {
         card.addView(wrapHorizontal(r1))
 
         val r2 = makeChipRow()
+        r2.addView(makeChip("Save As…") {
+            closePopover()
+            showSaveExportDialog(ExportFormat.PDF, shareToTelegram = false)
+        })
         r2.addView(makeChip("Export PNG") {
             closePopover()
             showSaveExportDialog(ExportFormat.PNG, shareToTelegram = false)
@@ -1140,27 +1215,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun openPdf(uri: Uri, restorePage: Int = 0, restoreZoom: Float = 1.0f) {
         saveCurrentSessionState()
-        val displayTitle = (getDisplayNameFromUri(uri) ?: "Document.pdf").removeSuffix(".pdf").ifBlank { "Document" }
+        val rawName = getDisplayNameFromUri(uri) ?: "Document.pdf"
+        val legacyUriKey = uri.toString()
         showWhisper("Opening PDF…")
         workerExecutor.execute {
             try {
-                val localDir = File(filesDir, "imported_pdfs").apply { if (!exists()) mkdirs() }
-                val key = uri.toString()
-                val hash = sha256Short(key)
-                val cachedPdf = File(localDir, "pdf_$hash.pdf")
+                // Copies external PDFs (like from Telegram) into My Files/Inbox & deduplicates by SHA-256
+                val imported = library.importOrLocatePdf(uri, rawName)
+                val localFile = imported.file
+                val contentHash = imported.contentHash
+                val displayTitle = localFile.nameWithoutExtension.ifBlank { "Document" }
 
-                if (uri.scheme == "file" && uri.path != null && File(uri.path!!).exists()) {
-                    val src = File(uri.path!!)
-                    if (src.canonicalPath != cachedPdf.canonicalPath) {
-                        src.copyTo(cachedPdf, overwrite = true)
-                    }
-                } else if (!cachedPdf.exists() || cachedPdf.length() == 0L) {
-                    contentResolver.openInputStream(uri)?.use { inp ->
-                        FileOutputStream(cachedPdf).use { out -> inp.copyTo(out) }
-                    } ?: throw IllegalStateException("Unable to read PDF")
-                }
-
-                val pfd = ParcelFileDescriptor.open(cachedPdf, ParcelFileDescriptor.MODE_READ_ONLY)
+                val pfd = ParcelFileDescriptor.open(localFile, ParcelFileDescriptor.MODE_READ_ONLY)
                 val renderer = PdfRenderer(pfd)
                 val count = max(1, renderer.pageCount)
 
@@ -1172,17 +1238,25 @@ class MainActivity : AppCompatActivity() {
 
                 runOnUiThread {
                     isPdfOpen = true
-                    currentPdfKey = key
+                    currentPdfKey = contentHash
+                    currentPdfFilePath = localFile.absolutePath
                     currentNoteFilePath = null
                     currentNoteTitle = displayTitle
                     titleTextView.text = currentNoteTitle
                     inkCanvas.setPdfPageCount(count)
                     inkCanvas.setPdfPageProvider { idx, targetW -> renderPdfPage(idx, targetW) }
 
-                    val sidecar = library.getPdfSidecarFile(key)
-                    if (sidecar.exists()) {
+                    // Load annotations by content hash (survives renames & folder moves!), fallback to legacy URI key
+                    val hashSidecar = library.getPdfSidecarFileByHash(contentHash)
+                    val legacySidecar = library.getPdfSidecarFile(legacyUriKey)
+                    val sidecarToLoad = when {
+                        hashSidecar.exists() -> hashSidecar
+                        legacySidecar.exists() -> legacySidecar
+                        else -> null
+                    }
+                    if (sidecarToLoad != null) {
                         try {
-                            inkCanvas.loadFromJsonString(sidecar.readText(Charsets.UTF_8), annotationsOnly = true)
+                            inkCanvas.loadFromJsonString(sidecarToLoad.readText(Charsets.UTF_8), annotationsOnly = true)
                         } catch (_: Exception) {
                         }
                     }
@@ -1192,8 +1266,20 @@ class MainActivity : AppCompatActivity() {
                         inkCanvas.setZoomCentered(restoreZoom)
                     }
                     pageIndicatorBtn.text = "${restorePage + 1} / $count"
-                    library.addRecent(key, displayTitle, isPdf = true)
-                    showWhisper("Opened \"$displayTitle\" ($count pages)")
+                    library.addRecent(localFile.absolutePath, displayTitle, isPdf = true, pdfHash = contentHash)
+                    library.saveSession(
+                        FastNoteLibrary.SessionState(
+                            pathOrUri = localFile.absolutePath,
+                            title = displayTitle,
+                            isPdf = true,
+                            pageIndex = restorePage,
+                            zoomScale = restoreZoom,
+                            reopenOnLaunch = library.loadSession().reopenOnLaunch,
+                            pdfHash = contentHash
+                        )
+                    )
+                    val suffix = if (imported.newlyImported) " · Saved to Inbox" else ""
+                    showWhisper("Opened \"$displayTitle\" ($count pages)$suffix")
                 }
             } catch (e: Exception) {
                 runOnUiThread { showWhisper("Could not open PDF: ${e.localizedMessage}") }
@@ -1235,7 +1321,7 @@ class MainActivity : AppCompatActivity() {
         pdfDescriptor = null
     }
 
-    // ==================== SAVE / LOAD NOTES & MY FILES ====================
+    // ==================== SAVE / LOAD NOTES & MY FILES DIRECTORY ====================
 
     private fun showRenameDialog() {
         val input = EditText(this).apply {
@@ -1243,13 +1329,38 @@ class MainActivity : AppCompatActivity() {
             setSelection(text.length)
         }
         AlertDialog.Builder(this)
-            .setTitle("Rename Note")
+            .setTitle(if (isPdfOpen) "Rename PDF" else "Rename Note")
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val n = input.text.toString().trim()
                 if (n.isNotEmpty()) {
-                    currentNoteTitle = n
-                    titleTextView.text = currentNoteTitle
+                    if (isPdfOpen && !currentPdfFilePath.isNullOrBlank()) {
+                        val f = File(currentPdfFilePath!!)
+                        val renamed = library.renameItem(f, n)
+                        if (renamed != null) {
+                            currentPdfFilePath = renamed.absolutePath
+                            currentNoteTitle = renamed.nameWithoutExtension
+                            titleTextView.text = currentNoteTitle
+                            showWhisper("Renamed PDF to \"$currentNoteTitle\"")
+                        } else {
+                            showWhisper("Name already exists or invalid")
+                        }
+                    } else if (!isPdfOpen && !currentNoteFilePath.isNullOrBlank()) {
+                        val f = File(currentNoteFilePath!!)
+                        val renamed = library.renameItem(f, n)
+                        if (renamed != null) {
+                            currentNoteFilePath = renamed.absolutePath
+                            currentNoteTitle = renamed.nameWithoutExtension
+                            titleTextView.text = currentNoteTitle
+                            showWhisper("Renamed note to \"$currentNoteTitle\"")
+                        } else {
+                            currentNoteTitle = n
+                            titleTextView.text = currentNoteTitle
+                        }
+                    } else {
+                        currentNoteTitle = n
+                        titleTextView.text = currentNoteTitle
+                    }
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -1295,6 +1406,7 @@ class MainActivity : AppCompatActivity() {
             closePdfResources()
             isPdfOpen = false
             currentPdfKey = null
+            currentPdfFilePath = null
             currentNoteFilePath = file.absolutePath
             val title = inkCanvas.loadFromJsonString(raw, annotationsOnly = false)
             currentNoteTitle = title.ifBlank { file.nameWithoutExtension }
@@ -1312,157 +1424,236 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showMyFilesDialog(dir: File, query: String = "", sortByDate: Boolean = true) {
+    private fun showMyFilesDialog(
+        dir: File,
+        query: String = "",
+        sortByDate: Boolean = true,
+        showRecentPdfsTab: Boolean = false
+    ) {
         currentLibraryDir = dir
         val items = library.listItems(dir, query, sortByDate)
+        val recentPdfs = library.getRecentPdfs()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
 
-        val pathText = TextView(this).apply {
-            text = if (query.isNotBlank()) "Search: \"$query\"" else library.relativeLabel(dir)
-            textSize = 13f
-            paint.isFakeBoldText = true
-            setTextColor(colorPlumText)
-            setPadding(dp(2), dp(2), dp(2), dp(6))
-        }
-        root.addView(pathText)
-
         var dialogRef: AlertDialog? = null
 
-        val actionRow = makeChipRow()
-        if (dir != library.rootDir() && query.isBlank()) {
-            actionRow.addView(makeChip("⬅ Up") {
+        // Top 2-Tab Switcher: Folders & Files  |  Recent PDFs
+        val tabRow = makeChipRow()
+        tabRow.addView(makeChip("📁 Folders & Files", active = !showRecentPdfsTab) {
+            if (showRecentPdfsTab) {
                 dialogRef?.dismiss()
-                showMyFilesDialog(dir.parentFile ?: library.rootDir(), "", sortByDate)
+                showMyFilesDialog(dir, query, sortByDate, showRecentPdfsTab = false)
+            }
+        })
+        tabRow.addView(makeChip("🕒 Recent PDFs (${recentPdfs.size})", active = showRecentPdfsTab) {
+            if (!showRecentPdfsTab) {
+                dialogRef?.dismiss()
+                showMyFilesDialog(dir, "", sortByDate, showRecentPdfsTab = true)
+            }
+        })
+        root.addView(wrapHorizontal(tabRow))
+
+        if (showRecentPdfsTab) {
+            val pdfActions = makeChipRow()
+            pdfActions.addView(makeChip("📄 Open PDF", active = true) {
+                dialogRef?.dismiss()
+                openPdfLauncher.launch(arrayOf("application/pdf"))
             })
-        }
-        actionRow.addView(makeChip("+ Folder") {
-            dialogRef?.dismiss()
-            showCreateFolderDialog(dir)
-        })
-        actionRow.addView(makeChip("+ Import") {
-            dialogRef?.dismiss()
-            importFileLauncher.launch(arrayOf("*/*"))
-        })
-        actionRow.addView(makeChip("Linked SAF") {
-            dialogRef?.dismiss()
-            val linked = library.getLinkedTreeUri()
-            if (linked != null) {
-                showSafFolderDialog(linked, DocumentsContract.getTreeDocumentId(linked), ArrayList())
+            pdfActions.addView(makeChip("+ New Folder") {
+                dialogRef?.dismiss()
+                showCreateFolderDialog(library.rootDir(), returnToRecentPdfs = false)
+            })
+            root.addView(wrapHorizontal(pdfActions))
+
+            val scroll = ScrollView(this)
+            val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val dateFmt = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
+
+            if (recentPdfs.isEmpty()) {
+                listLayout.addView(TextView(this).apply {
+                    text = "No PDFs opened yet.\nTap any PDF in Telegram (choose FastNote) or tap \"Open PDF\" above — every PDF you open appears here."
+                    setTextColor(colorMutedText)
+                    textSize = 13f
+                    setPadding(dp(6), dp(18), dp(6), dp(18))
+                })
             } else {
-                openFolderTreeLauncher.launch(null)
-            }
-        })
-        actionRow.addView(makeChip("🗑 Trash") {
-            dialogRef?.dismiss()
-            showTrashDialog()
-        })
-        actionRow.addView(makeChip("Backup ZIP") {
-            dialogRef?.dismiss()
-            showBackupDialog()
-        })
-        actionRow.addView(makeChip(if (sortByDate) "Sort: Date" else "Sort: Name") {
-            dialogRef?.dismiss()
-            showMyFilesDialog(dir, query, !sortByDate)
-        })
-        val reopenOn = library.loadSession().reopenOnLaunch
-        actionRow.addView(makeChip(if (reopenOn) "Auto-Reopen: ON" else "Auto-Reopen: OFF", reopenOn) {
-            library.setReopenOnLaunch(!reopenOn)
-            dialogRef?.dismiss()
-            showMyFilesDialog(dir, query, sortByDate)
-        })
-        root.addView(wrapHorizontal(actionRow))
+                for (rec in recentPdfs) {
+                    val fileObj = if (rec.pathOrUri.startsWith("/")) File(rec.pathOrUri) else null
+                    val folderLabel = if (fileObj != null && fileObj.exists()) library.folderLabelForFile(fileObj) else "External PDF"
+                    val timeLabel = if (rec.lastOpenedMs > 0L) " · ${dateFmt.format(Date(rec.lastOpenedMs))}" else ""
 
-        // Search box
-        val searchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        val searchInput = EditText(this).apply {
-            hint = "Search notes & PDFs…"
-            setText(query)
-            setSingleLine(true)
-            inputType = InputType.TYPE_CLASS_TEXT
-            textSize = 13f
-        }
-        searchRow.addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        searchRow.addView(makeChip("Find") {
-            dialogRef?.dismiss()
-            showMyFilesDialog(dir, searchInput.text.toString(), sortByDate)
-        })
-        root.addView(searchRow)
-
-        val scroll = ScrollView(this)
-        val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        // Recents strip
-        val recents = library.getRecents()
-        if (query.isBlank() && dir == library.rootDir() && recents.isNotEmpty()) {
-            listLayout.addView(makeSectionLabel("Recent"))
-            val recRow = makeChipRow()
-            for (rec in recents.take(6)) {
-                val badge = if (rec.isPdf) "📄 " else "📝 "
-                recRow.addView(makeChip(badge + rec.title.take(18)) {
-                    dialogRef?.dismiss()
-                    if (rec.isPdf) openPdf(Uri.parse(rec.pathOrUri))
-                    else {
-                        val rf = File(rec.pathOrUri)
-                        if (rf.exists()) loadNoteFromFile(rf) else showWhisper("File missing")
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(10), dp(10), dp(6), dp(10))
+                        background = makeCardBg(Color.WHITE, colorPillBorder, dp(10).toFloat())
                     }
-                })
-            }
-            listLayout.addView(wrapHorizontal(recRow))
-        }
+                    val textCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setOnClickListener {
+                            dialogRef?.dismiss()
+                            if (fileObj != null && fileObj.exists()) openPdf(Uri.fromFile(fileObj))
+                            else openPdf(Uri.parse(rec.pathOrUri))
+                        }
+                    }
+                    textCol.addView(TextView(this).apply {
+                        text = "📄  ${rec.title}"
+                        textSize = 14f
+                        paint.isFakeBoldText = true
+                        setTextColor(colorPlumText)
+                    })
+                    textCol.addView(TextView(this).apply {
+                        text = "$folderLabel$timeLabel"
+                        textSize = 11f
+                        setTextColor(colorMutedText)
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                    row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        if (items.isEmpty()) {
-            listLayout.addView(TextView(this).apply {
-                text = "Folder is empty — tap + Folder or + Import"
-                setTextColor(colorMutedText)
-                setPadding(dp(4), dp(14), dp(4), dp(14))
-            })
+                    if (fileObj != null && fileObj.exists()) {
+                        row.addView(makeChip("⋮") {
+                            dialogRef?.dismiss()
+                            showItemOptionsDialog(fileObj, fileObj.parentFile ?: library.rootDir(), returnToRecentPdfs = true)
+                        })
+                    }
+                    listLayout.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(6)
+                    })
+                }
+            }
+            scroll.addView(listLayout)
+            root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360)))
         } else {
-            for (f in items) {
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(10), dp(4), dp(10))
-                    background = makeCardBg(Color.WHITE, colorPillBorder, dp(10).toFloat())
-                }
-                val icon = when {
-                    f.isDirectory -> "📁"
-                    f.extension.equals("pdf", true) -> "📄"
-                    f.extension.lowercase(Locale.ROOT) in listOf("ttf", "otf") -> "🔤"
-                    f.extension.equals("json", true) -> "📝"
-                    else -> "📎"
-                }
-                val label = TextView(this).apply {
-                    text = "$icon  ${f.name}"
-                    textSize = 14f
-                    setTextColor(colorPlumText)
-                    setOnClickListener {
-                        dialogRef?.dismiss()
-                        handleOpenLibraryItem(f)
-                    }
-                }
-                row.addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                row.addView(makeChip("⋮") {
+            val pathText = TextView(this).apply {
+                text = if (query.isNotBlank()) "Search: \"$query\"" else library.relativeLabel(dir)
+                textSize = 13f
+                paint.isFakeBoldText = true
+                setTextColor(colorPlumText)
+                setPadding(dp(2), dp(4), dp(2), dp(4))
+            }
+            root.addView(pathText)
+
+            val actionRow = makeChipRow()
+            if (dir != library.rootDir() && query.isBlank()) {
+                actionRow.addView(makeChip("⬅ Up") {
                     dialogRef?.dismiss()
-                    showItemOptionsDialog(f, dir)
-                })
-                listLayout.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(5)
+                    showMyFilesDialog(dir.parentFile ?: library.rootDir(), "", sortByDate)
                 })
             }
+            actionRow.addView(makeChip("+ Folder") {
+                dialogRef?.dismiss()
+                showCreateFolderDialog(dir)
+            })
+            actionRow.addView(makeChip("+ Import") {
+                dialogRef?.dismiss()
+                importFileLauncher.launch(arrayOf("*/*"))
+            })
+            actionRow.addView(makeChip("Linked SAF") {
+                dialogRef?.dismiss()
+                val linked = library.getLinkedTreeUri()
+                if (linked != null) {
+                    showSafFolderDialog(linked, DocumentsContract.getTreeDocumentId(linked), ArrayList())
+                } else {
+                    openFolderTreeLauncher.launch(null)
+                }
+            })
+            actionRow.addView(makeChip("🗑 Trash") {
+                dialogRef?.dismiss()
+                showTrashDialog()
+            })
+            actionRow.addView(makeChip("Backup ZIP") {
+                dialogRef?.dismiss()
+                showBackupDialog()
+            })
+            actionRow.addView(makeChip(if (sortByDate) "Sort: Date" else "Sort: Name") {
+                dialogRef?.dismiss()
+                showMyFilesDialog(dir, query, !sortByDate)
+            })
+            val reopenOn = library.loadSession().reopenOnLaunch
+            actionRow.addView(makeChip(if (reopenOn) "Auto-Reopen: ON" else "Auto-Reopen: OFF", reopenOn) {
+                library.setReopenOnLaunch(!reopenOn)
+                dialogRef?.dismiss()
+                showMyFilesDialog(dir, query, sortByDate)
+            })
+            root.addView(wrapHorizontal(actionRow))
+
+            // Search box
+            val searchRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(6))
+            }
+            val searchInput = EditText(this).apply {
+                hint = "Search folders, notes & PDFs…"
+                setText(query)
+                setSingleLine(true)
+                inputType = InputType.TYPE_CLASS_TEXT
+                textSize = 13f
+            }
+            searchRow.addView(searchInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            searchRow.addView(makeChip("Find") {
+                dialogRef?.dismiss()
+                showMyFilesDialog(dir, searchInput.text.toString(), sortByDate)
+            })
+            root.addView(searchRow)
+
+            val scroll = ScrollView(this)
+            val listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+            if (items.isEmpty()) {
+                listLayout.addView(TextView(this).apply {
+                    text = "Folder is empty — tap + Folder or + Import"
+                    setTextColor(colorMutedText)
+                    setPadding(dp(4), dp(14), dp(4), dp(14))
+                })
+            } else {
+                for (f in items) {
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(10), dp(4), dp(10))
+                        background = makeCardBg(Color.WHITE, colorPillBorder, dp(10).toFloat())
+                    }
+                    val icon = when {
+                        f.isDirectory -> "📁"
+                        f.extension.equals("pdf", true) -> "📄"
+                        f.extension.lowercase(Locale.ROOT) in listOf("ttf", "otf") -> "🔤"
+                        f.extension.equals("json", true) -> "📝"
+                        else -> "📎"
+                    }
+                    val countSuffix = if (f.isDirectory) {
+                        val c = f.listFiles()?.size ?: 0
+                        "  ($c)"
+                    } else ""
+                    val label = TextView(this).apply {
+                        text = "$icon  ${f.name}$countSuffix"
+                        textSize = 14f
+                        setTextColor(colorPlumText)
+                        setOnClickListener {
+                            dialogRef?.dismiss()
+                            handleOpenLibraryItem(f)
+                        }
+                    }
+                    row.addView(label, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(makeChip("⋮") {
+                        dialogRef?.dismiss()
+                        showItemOptionsDialog(f, dir, returnToRecentPdfs = false)
+                    })
+                    listLayout.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(5)
+                    })
+                }
+            }
+            scroll.addView(listLayout)
+            root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(310)))
         }
-        scroll.addView(listLayout)
-        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)))
 
         dialogRef = AlertDialog.Builder(this)
-            .setTitle("My Files")
+            .setTitle("My Files & Recent PDFs")
             .setView(root)
             .setNegativeButton("Close", null)
             .create()
@@ -1487,52 +1678,153 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showCreateFolderDialog(parent: File) {
-        val input = EditText(this).apply { hint = "Folder name (e.g. Arabic Unit 2)" }
+    private fun showCreateFolderDialog(parent: File, returnToRecentPdfs: Boolean = false) {
+        val input = EditText(this).apply { hint = "Folder name (e.g. Biology, Arabic Unit 2)" }
         AlertDialog.Builder(this)
             .setTitle("New Folder")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
                 val created = library.createFolder(parent, input.text.toString())
                 showWhisper(if (created != null) "Created \"${created.name}\"" else "Could not create folder")
-                showMyFilesDialog(parent)
+                showMyFilesDialog(parent, showRecentPdfsTab = returnToRecentPdfs)
             }
-            .setNegativeButton("Cancel") { _, _ -> showMyFilesDialog(parent) }
+            .setNegativeButton("Cancel") { _, _ -> showMyFilesDialog(parent, showRecentPdfsTab = returnToRecentPdfs) }
             .show()
     }
 
-    private fun showItemOptionsDialog(item: File, currentDir: File) {
-        val opts = arrayOf("Open", "Rename", "Move to Root", "Move to Trash (30d)")
+    private fun showItemOptionsDialog(item: File, currentDir: File, returnToRecentPdfs: Boolean = false) {
+        val opts = arrayOf("Open", "Rename", "Move to Folder…", "Move to Trash (30d)")
         AlertDialog.Builder(this)
             .setTitle(item.name)
             .setItems(opts) { _, which ->
                 when (which) {
                     0 -> handleOpenLibraryItem(item)
                     1 -> {
-                        val inp = EditText(this).apply { setText(item.nameWithoutExtension) }
+                        val inp = EditText(this).apply {
+                            setText(if (item.isDirectory) item.name else item.nameWithoutExtension)
+                            setSelection(text.length)
+                        }
                         AlertDialog.Builder(this)
                             .setTitle("Rename")
                             .setView(inp)
                             .setPositiveButton("Save") { _, _ ->
-                                library.renameItem(item, inp.text.toString())
-                                showMyFilesDialog(currentDir)
+                                val oldPath = item.absolutePath
+                                val renamed = library.renameItem(item, inp.text.toString())
+                                if (renamed != null) {
+                                    updateOpenPathsAfterMoveOrRename(oldPath, renamed)
+                                    showWhisper("Renamed to \"${renamed.name}\"")
+                                } else {
+                                    showWhisper("Could not rename (name may already exist)")
+                                }
+                                showMyFilesDialog(currentDir, showRecentPdfsTab = returnToRecentPdfs)
                             }
-                            .setNegativeButton("Cancel") { _, _ -> showMyFilesDialog(currentDir) }
+                            .setNegativeButton("Cancel") { _, _ ->
+                                showMyFilesDialog(currentDir, showRecentPdfsTab = returnToRecentPdfs)
+                            }
                             .show()
                     }
                     2 -> {
-                        library.moveItem(item, library.rootDir())
-                        showMyFilesDialog(currentDir)
+                        showMoveToFolderDialog(
+                            item = item,
+                            returnDir = currentDir,
+                            returnToDialog = true,
+                            returnToRecentPdfs = returnToRecentPdfs
+                        )
                     }
                     3 -> {
                         val ok = library.moveToTrash(item)
                         showWhisper(if (ok) "Moved to 30-day Trash" else "Could not delete")
-                        showMyFilesDialog(currentDir)
+                        showMyFilesDialog(currentDir, showRecentPdfsTab = returnToRecentPdfs)
                     }
                 }
             }
-            .setNegativeButton("Back") { _, _ -> showMyFilesDialog(currentDir) }
+            .setNegativeButton("Back") { _, _ ->
+                showMyFilesDialog(currentDir, showRecentPdfsTab = returnToRecentPdfs)
+            }
             .show()
+    }
+
+    private fun showMoveToFolderDialog(
+        item: File,
+        returnDir: File,
+        returnToDialog: Boolean = true,
+        returnToRecentPdfs: Boolean = false
+    ) {
+        val folders = library.listAllFolders(excludeDir = if (item.isDirectory) item else null)
+        val labels = mutableListOf("➕ Create New Folder & Move Here…")
+        for (folder in folders) {
+            labels.add("📁  ${library.relativeLabel(folder)}")
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Move \"${item.name}\" to…")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == 0) {
+                    val inp = EditText(this).apply { hint = "New folder name" }
+                    AlertDialog.Builder(this)
+                        .setTitle("New Folder")
+                        .setView(inp)
+                        .setPositiveButton("Create & Move") { _, _ ->
+                            val created = library.createFolder(library.rootDir(), inp.text.toString())
+                            if (created != null) {
+                                val oldPath = item.absolutePath
+                                val moved = library.moveItem(item, created)
+                                if (moved != null) {
+                                    updateOpenPathsAfterMoveOrRename(oldPath, moved)
+                                    showWhisper("Moved to ${library.relativeLabel(created)}")
+                                }
+                            } else {
+                                showWhisper("Could not create folder")
+                            }
+                            if (returnToDialog) {
+                                showMyFilesDialog(returnDir, showRecentPdfsTab = returnToRecentPdfs)
+                            }
+                        }
+                        .setNegativeButton("Cancel") { _, _ ->
+                            if (returnToDialog) showMyFilesDialog(returnDir, showRecentPdfsTab = returnToRecentPdfs)
+                        }
+                        .show()
+                } else {
+                    val target = folders.getOrNull(which - 1) ?: return@setItems
+                    val oldPath = item.absolutePath
+                    val moved = library.moveItem(item, target)
+                    if (moved != null) {
+                        updateOpenPathsAfterMoveOrRename(oldPath, moved)
+                        showWhisper("Moved to ${library.relativeLabel(target)}")
+                    } else {
+                        showWhisper("Could not move item")
+                    }
+                    if (returnToDialog) {
+                        showMyFilesDialog(returnDir, showRecentPdfsTab = returnToRecentPdfs)
+                    }
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                if (returnToDialog) showMyFilesDialog(returnDir, showRecentPdfsTab = returnToRecentPdfs)
+            }
+            .show()
+    }
+
+    private fun updateOpenPathsAfterMoveOrRename(oldPath: String, newItem: File) {
+        val newPath = newItem.absolutePath
+        if (currentPdfFilePath == oldPath) {
+            currentPdfFilePath = newPath
+            if (!newItem.isDirectory) {
+                currentNoteTitle = newItem.nameWithoutExtension
+                titleTextView.text = currentNoteTitle
+            }
+        } else if (newItem.isDirectory && currentPdfFilePath?.startsWith(oldPath + File.separator) == true) {
+            currentPdfFilePath = newPath + currentPdfFilePath!!.removePrefix(oldPath)
+        }
+        if (currentNoteFilePath == oldPath) {
+            currentNoteFilePath = newPath
+            if (!newItem.isDirectory) {
+                currentNoteTitle = newItem.nameWithoutExtension
+                titleTextView.text = currentNoteTitle
+            }
+        } else if (newItem.isDirectory && currentNoteFilePath?.startsWith(oldPath + File.separator) == true) {
+            currentNoteFilePath = newPath + currentNoteFilePath!!.removePrefix(oldPath)
+        }
     }
 
     private fun showTrashDialog() {
@@ -2227,11 +2519,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun sanitizeFileName(raw: String): String =
         raw.trim().replace(Regex("[\\\\/:*?\"<>|\\r\\n\\t]+"), "_").trim(' ', '.')
-
-    private fun sha256Short(input: String): String {
-        val d = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return d.take(10).joinToString("") { "%02x".format(it) }
-    }
 
     private fun copyToClipboard(text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
