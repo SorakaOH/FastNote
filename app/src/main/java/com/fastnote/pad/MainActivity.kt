@@ -1,5 +1,9 @@
 package com.fastnote.pad
 
+import kotlin.math.abs
+import android.view.Window
+import android.graphics.drawable.ColorDrawable
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -187,6 +191,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var popoverCard: LinearLayout
     private lateinit var inkCanvas: InkCanvasView
     private lateinit var slideRail: PageSlideRailView
+    private lateinit var palmShield: PalmRestShieldView
 
     private lateinit var iconPen: ToolIconView
     private lateinit var iconHighlighter: ToolIconView
@@ -389,7 +394,10 @@ class MainActivity : AppCompatActivity() {
         if (isPdfOpen && !currentPdfKey.isNullOrBlank()) {
             val hash = currentPdfKey!!
             val sidecar = library.getPdfSidecarFileByHash(hash)
-            saveNoteToFile(sidecar, currentNoteTitle, quiet = true)
+            if (inkCanvas.isDirty() || !sidecar.exists()) {
+                saveNoteToFile(sidecar, currentNoteTitle, quiet = true)
+                inkCanvas.markClean()
+            }
             val savedPath = currentPdfFilePath ?: hash
             library.saveSession(
                 FastNoteLibrary.SessionState(
@@ -405,7 +413,10 @@ class MainActivity : AppCompatActivity() {
             library.addRecent(savedPath, currentNoteTitle, isPdf = true, pdfHash = hash)
         } else if (inkCanvas.hasAnyContent() || currentNoteFilePath != null) {
             val target = currentNoteFilePath?.let { File(it) } ?: autosaveFile()
-            saveNoteToFile(target, currentNoteTitle, quiet = true)
+            if (inkCanvas.isDirty() || !target.exists()) {
+                saveNoteToFile(target, currentNoteTitle, quiet = true)
+                inkCanvas.markClean()
+            }
             library.saveSession(
                 FastNoteLibrary.SessionState(
                     pathOrUri = target.absolutePath,
@@ -518,6 +529,24 @@ class MainActivity : AppCompatActivity() {
             showTextStickerDialog(pageIdx, sticker, sticker.x, sticker.y)
         }
         canvasHost.addView(inkCanvas, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        palmShield = PalmRestShieldView(this).apply {
+            visibility = View.GONE
+        }
+        canvasHost.addView(
+            palmShield,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(116),
+                Gravity.BOTTOM
+            )
+        )
+        inkCanvas.onGestureUndoRedo = { isRedo, ok ->
+            if (isRedo) {
+                showWhisper(if (ok) "↪ Redo (3-finger tap)" else "Nothing to redo")
+            } else {
+                showWhisper(if (ok) "↩ Undo (2-finger tap)" else "Nothing to undo")
+            }
+        }
 
         slideRail = PageSlideRailView(this)
         slideRail.onScrubToPage = { idx -> inkCanvas.scrollToPage(idx) }
@@ -865,6 +894,15 @@ class MainActivity : AppCompatActivity() {
         })
 
         val extra = makeChipRow()
+        extra.addView(makeChip("🎯 Stabilizer: ${inkCanvas.getStabilizerLevel().label}", inkCanvas.getStabilizerLevel() != InkCanvasView.StabilizerLevel.OFF) {
+            val all = InkCanvasView.StabilizerLevel.values()
+            inkCanvas.setStabilizerLevel(all[(inkCanvas.getStabilizerLevel().ordinal + 1) % all.size])
+            showPopover(Popover.PEN)
+        })
+        extra.addView(makeChip("📏 Hold Line: ${if (inkCanvas.isHoldStraightenEnabled()) "ON" else "OFF"}", inkCanvas.isHoldStraightenEnabled()) {
+            inkCanvas.setHoldStraightenEnabled(!inkCanvas.isHoldStraightenEnabled())
+            showPopover(Popover.PEN)
+        })
         extra.addView(makeChip(if (inkCanvas.isStylusOnlyMode()) "Stylus Only: ON" else "Stylus Only: OFF", inkCanvas.isStylusOnlyMode()) {
             inkCanvas.setStylusOnlyMode(!inkCanvas.isStylusOnlyMode())
             showPopover(Popover.PEN)
@@ -1073,6 +1111,14 @@ class MainActivity : AppCompatActivity() {
         r2.addView(makeChip("Rename") {
             closePopover()
             showRenameDialog()
+        })
+        r2.addView(makeChip("🖐️ Palm Shield", active = (palmShield.visibility == View.VISIBLE)) {
+            palmShield.visibility = if (palmShield.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            showPopover(Popover.PDF)
+            showWhisper(
+                if (palmShield.visibility == View.VISIBLE) "Palm rest active — drag top bar to resize!"
+                else "Palm shield hidden"
+            )
         })
         card.addView(wrapHorizontal(r2))
     }
@@ -1296,7 +1342,7 @@ class MainActivity : AppCompatActivity() {
             val w = targetWidth.coerceAtLeast(120)
             val ratio = page.height.toFloat() / max(1, page.width).toFloat()
             val h = (w * ratio).roundToInt().coerceAtLeast(120)
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
             bmp.eraseColor(Color.WHITE)
             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
             bmp
@@ -1436,10 +1482,29 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FFF8FB"))
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), colorPillBorder)
+            }
         }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(8))
+        }
+        titleRow.addView(TextView(this).apply {
+            text = if (showRecentPdfsTab) "🕒 Recent PDFs" else "📂 My Files"
+            textSize = 16.5f
+            setTextColor(colorPlumText)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        titleRow.addView(makeChip("✕") { dialogRef?.dismiss() })
+        root.addView(titleRow)
 
-        var dialogRef: AlertDialog? = null
+        var dialogRef: Dialog? = null
 
         // Top 2-Tab Switcher: Folders & Files  |  Recent PDFs
         val tabRow = makeChipRow()
@@ -1526,7 +1591,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             scroll.addView(listLayout)
-            root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360)))
+            root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         } else {
             val pathText = TextView(this).apply {
                 text = if (query.isNotBlank()) "Search: \"$query\"" else library.relativeLabel(dir)
@@ -1649,15 +1714,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             scroll.addView(listLayout)
-            root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(310)))
+            root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
 
-        dialogRef = AlertDialog.Builder(this)
-            .setTitle("My Files & Recent PDFs")
-            .setView(root)
-            .setNegativeButton("Close", null)
-            .create()
-        dialogRef.show()
+        val footerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, 0)
+        }
+        footerRow.addView(makeChip("Close") { dialogRef?.dismiss() })
+        root.addView(footerRow)
+
+        val floatingDlg = Dialog(this).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(root)
+            setCanceledOnTouchOutside(true)
+        }
+        dialogRef = floatingDlg
+        floatingDlg.show()
+        floatingDlg.window?.let { win ->
+            win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            win.setDimAmount(0.35f)
+            val dm = resources.displayMetrics
+            val w = (dm.widthPixels * 0.88f).toInt().coerceAtMost(dp(640))
+            val h = (dm.heightPixels * 0.82f).toInt().coerceAtMost(dp(680))
+            win.setLayout(w, h)
+            win.setGravity(Gravity.CENTER)
+        }
     }
 
     private fun handleOpenLibraryItem(f: File) {
@@ -2708,5 +2791,78 @@ class PageSlideRailView(context: Context) : View(context) {
             }
         }
         return super.onTouchEvent(event)
+    }
+}
+
+
+// ==================== MOVABLE PALM-REST SHIELD BAR ====================
+
+class PalmRestShieldView(context: Context) : View(context) {
+
+    private var dragStartRawY = 0f
+    private var startHeight = 0
+    private var draggingHandle = false
+    private val d = resources.displayMetrics.density
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val handleZonePx = 30f * d
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        p.style = Paint.Style.FILL
+        p.color = Color.argb(175, 255, 240, 246)
+        canvas.drawRoundRect(0f, 0f, w, h + 18f * d, 18f * d, 18f * d, p)
+
+        p.color = Color.argb(215, 244, 143, 177)
+        canvas.drawRect(0f, 0f, w, 2.5f * d, p)
+
+        val pillW = 68f * d
+        val pillH = 5f * d
+        p.color = Color.parseColor("#E91E63")
+        canvas.drawRoundRect(
+            (w - pillW) / 2f,
+            8f * d,
+            (w + pillW) / 2f,
+            8f * d + pillH,
+            pillH / 2f,
+            pillH / 2f,
+            p
+        )
+
+        p.color = Color.parseColor("#880E4F")
+        p.textSize = 11f * d
+        p.textAlign = Paint.Align.CENTER
+        canvas.drawText("🖐️ Palm Rest Area — drag top edge to resize", w / 2f, 26f * d, p)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val lp = layoutParams as? FrameLayout.LayoutParams ?: return true
+        val parentH = (parent as? View)?.height ?: return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                draggingHandle = event.y <= handleZonePx
+                if (draggingHandle) {
+                    dragStartRawY = event.rawY
+                    startHeight = lp.height.takeIf { it > 0 } ?: height
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (draggingHandle) {
+                    val dy = (dragStartRawY - event.rawY).toInt()
+                    val minH = (48f * d).toInt()
+                    val maxH = (parentH * 0.52f).toInt().coerceAtLeast(minH)
+                    lp.height = (startHeight + dy).coerceIn(minH, maxH)
+                    layoutParams = lp
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                draggingHandle = false
+                return true
+            }
+        }
+        return true
     }
 }
