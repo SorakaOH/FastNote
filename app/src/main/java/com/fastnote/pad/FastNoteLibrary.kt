@@ -430,16 +430,53 @@ class FastNoteLibrary(private val context: Context) {
         prefs.edit().putBoolean("reopen_on_launch", enabled).apply()
     }
 
+    private fun normalizeRecentKey(pathOrUri: String): String {
+        val trimmed = pathOrUri.trim()
+        if (trimmed.isEmpty()) return ""
+        if (trimmed.startsWith("content://", ignoreCase = true)) {
+            return try { Uri.decode(trimmed) } catch (_: Exception) { trimmed }
+        }
+        val rawPath = if (trimmed.startsWith("file://", ignoreCase = true)) {
+            Uri.parse(trimmed).path ?: trimmed
+        } else {
+            trimmed
+        }
+        return if (rawPath.startsWith("/")) {
+            try { File(rawPath).canonicalPath } catch (_: Exception) { rawPath }
+        } else {
+            rawPath
+        }
+    }
+
+    private fun normalizeRecentTitle(title: String): String =
+        title.trim().lowercase(Locale.ROOT).removeSuffix(".json").removeSuffix(".pdf")
+
+    private fun isAutosavePath(normKey: String): Boolean =
+        normKey.endsWith("/autosave.json", ignoreCase = true) ||
+            normKey.endsWith("\\autosave.json", ignoreCase = true)
+
     fun addRecent(pathOrUri: String, title: String, isPdf: Boolean, pdfHash: String = "") {
         if (pathOrUri.isBlank()) return
+        val normKey = normalizeRecentKey(pathOrUri)
+        if (normKey.isEmpty() || isAutosavePath(normKey)) return
+        val cleanTitle = title.trim().ifEmpty { if (isPdf) "PDF Document" else "Note" }
+        val normTitle = normalizeRecentTitle(cleanTitle)
+        val storedPath = if (pathOrUri.trim().startsWith("content://", ignoreCase = true)) {
+            pathOrUri.trim()
+        } else {
+            normKey
+        }
         val existing = getRecents().filterNot { entry ->
-            entry.pathOrUri == pathOrUri || (pdfHash.isNotBlank() && entry.pdfHash == pdfHash)
+            val eKey = normalizeRecentKey(entry.pathOrUri)
+            eKey == normKey ||
+                (pdfHash.isNotBlank() && entry.pdfHash.isNotBlank() && entry.pdfHash == pdfHash) ||
+                (entry.isPdf == isPdf && normTitle.isNotEmpty() && normalizeRecentTitle(entry.title) == normTitle)
         }.toMutableList()
         existing.add(
             0,
             RecentEntry(
-                pathOrUri = pathOrUri,
-                title = title,
+                pathOrUri = storedPath,
+                title = cleanTitle,
                 isPdf = isPdf,
                 lastOpenedMs = System.currentTimeMillis(),
                 pdfHash = pdfHash
@@ -450,31 +487,74 @@ class FastNoteLibrary(private val context: Context) {
 
     fun getRecents(): List<RecentEntry> {
         val raw = prefs.getString("recent_list", null) ?: return emptyList()
-        return try {
+        val out = mutableListOf<RecentEntry>()
+        val seenKeys = hashSetOf<String>()
+        val seenHashes = hashSetOf<String>()
+        val seenTitles = hashSetOf<String>()
+        var dirty = false
+        try {
             val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val p = o.optString("p", "")
-                if (p.isBlank()) null
-                else RecentEntry(
-                    pathOrUri = p,
-                    title = o.optString("t", "Note"),
-                    isPdf = o.optBoolean("pdf", false),
-                    lastOpenedMs = o.optLong("ts", 0L),
-                    pdfHash = o.optString("h", "")
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val p = o.optString("p", "").trim()
+                if (p.isBlank()) {
+                    dirty = true
+                    continue
+                }
+                val normKey = normalizeRecentKey(p)
+                if (isAutosavePath(normKey)) {
+                    dirty = true
+                    continue
+                }
+                val isPdf = o.optBoolean("pdf", false)
+                if (normKey.startsWith("/") && !File(normKey).exists()) {
+                    dirty = true
+                    continue
+                }
+                val hash = o.optString("h", "").trim()
+                val title = o.optString("t", if (isPdf) "PDF Document" else "Note").trim()
+                    .ifEmpty { if (isPdf) "PDF Document" else "Note" }
+                val prefix = if (isPdf) "P" else "N"
+                val titleSig = "$prefix:${normalizeRecentTitle(title)}"
+                if (!seenKeys.add(normKey)) {
+                    dirty = true
+                    continue
+                }
+                if (hash.isNotBlank() && !seenHashes.add(hash)) {
+                    dirty = true
+                    continue
+                }
+                if (!seenTitles.add(titleSig)) {
+                    dirty = true
+                    continue
+                }
+                val storedPath = if (p.startsWith("content://", ignoreCase = true)) p else normKey
+                if (storedPath != p) dirty = true
+                out.add(
+                    RecentEntry(
+                        pathOrUri = storedPath,
+                        title = title,
+                        isPdf = isPdf,
+                        lastOpenedMs = o.optLong("ts", 0L),
+                        pdfHash = hash
+                    )
                 )
             }
         } catch (_: Exception) {
-            emptyList()
+            return emptyList()
         }
+        if (dirty) saveRecents(out)
+        return out
     }
 
-    fun getRecentPdfs(): List<RecentEntry> {
-        return getRecents().filter { entry ->
-            if (!entry.isPdf) return@filter false
-            if (entry.pathOrUri.startsWith("/")) File(entry.pathOrUri).exists()
-            else true
+    fun getRecentPdfs(): List<RecentEntry> = getRecents().filter { it.isPdf }
+
+    fun removeRecent(pathOrUri: String) {
+        val target = normalizeRecentKey(pathOrUri)
+        val filtered = getRecents().filterNot { e ->
+            e.pathOrUri == pathOrUri || normalizeRecentKey(e.pathOrUri) == target
         }
+        saveRecents(filtered)
     }
 
     private fun saveRecents(list: List<RecentEntry>) {
